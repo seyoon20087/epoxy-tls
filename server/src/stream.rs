@@ -180,9 +180,35 @@ fn is_global(addr: IpAddr) -> bool {
 	}
 }
 
+/// Parse a wispnet host: `<base64>.wisp`, where the base64 decodes to the decimal server id,
+/// optionally followed by `-` and the server's access token in hex (private servers).
+fn parse_wispnet_host(host: &str) -> Option<(u32, Option<u128>)> {
+	let decoded = BASE64_STANDARD.decode(host.split(".wisp").next()?).ok()?;
+	let decoded = std::str::from_utf8(&decoded).ok()?;
+	match decoded.split_once('-') {
+		Some((id, token)) => Some((
+			id.parse().ok()?,
+			Some(u128::from_str_radix(token, 16).ok()?),
+		)),
+		None => Some((decoded.parse().ok()?, None)),
+	}
+}
+
+/// A host as shown in stats: the access token of a private wispnet server is left out, since
+/// stats are unauthenticated and the token is what grants access.
+pub fn redact_wispnet_host(host: &str) -> String {
+	match parse_wispnet_host(host) {
+		Some((id, Some(_))) if host.ends_with(".wisp") => {
+			format!("{}.wisp", BASE64_STANDARD.encode(id.to_string()))
+		}
+		_ => host.to_string(),
+	}
+}
+
 pub enum ResolvedPacket {
 	Valid(ConnectPacket),
-	ValidWispnet(u32, ConnectPacket),
+	/// Wispnet server id, access token (required for private servers), packet.
+	ValidWispnet(u32, Option<u128>, ConnectPacket),
 	NoResolvedAddrs,
 	Blocked,
 	Invalid,
@@ -191,17 +217,10 @@ pub enum ResolvedPacket {
 impl ClientStream {
 	pub async fn resolve(packet: ConnectPacket) -> anyhow::Result<ResolvedPacket> {
 		if CONFIG.wisp.has_wispnet() && packet.host.ends_with(".wisp") {
-			if let Some(wispnet_server) = packet.host.split(".wisp").next() {
-				debug!("routing {:?} through wispnet", packet);
-				let decoded = BASE64_STANDARD
-					.decode(wispnet_server)
-					.context("failed to decode wispnet server")?;
-				let server_id = u32::from_str(
-					&String::from_utf8(decoded).context("wispnet server was not a string")?,
-				)
-				.context("failed to parse wispnet server from string")?;
-				return Ok(ResolvedPacket::ValidWispnet(server_id, packet));
-			}
+			debug!("routing {:?} through wispnet", packet);
+			let (server_id, token) =
+				parse_wispnet_host(&packet.host).context("invalid wispnet host")?;
+			return Ok(ResolvedPacket::ValidWispnet(server_id, token, packet));
 		}
 
 		cfg_if! {
@@ -493,6 +512,26 @@ mod tests {
 		for s in ["example.com", "deadbeef", "1.example", "0x.1", "1..2", "a.b.c.d.e"] {
 			assert!(!is_ip_literal(s), "{s}");
 		}
+	}
+
+	#[test]
+	fn wispnet_host_forms() {
+		let host = |s: &str| format!("{}.wisp", BASE64_STANDARD.encode(s));
+		assert_eq!(parse_wispnet_host(&host("42")), Some((42, None)));
+		assert_eq!(parse_wispnet_host(&host("42-ff")), Some((42, Some(255))));
+		let token = u128::MAX - 5;
+		assert_eq!(
+			parse_wispnet_host(&host(&format!("7-{token:032x}"))),
+			Some((7, Some(token)))
+		);
+		for bad in ["", "x", "42-", "42-zz", "-ff", "4294967296"] {
+			assert_eq!(parse_wispnet_host(&host(bad)), None, "{bad}");
+		}
+		assert_eq!(parse_wispnet_host("!!!.wisp"), None);
+
+		assert_eq!(redact_wispnet_host(&host("42-ff")), host("42"));
+		assert_eq!(redact_wispnet_host(&host("42")), host("42"));
+		assert_eq!(redact_wispnet_host("example.com"), "example.com");
 	}
 
 	#[test]

@@ -87,9 +87,9 @@ pub async fn handle_wsproxy(
 			};
 			(stream, resolved)
 		}
-		ResolvedPacket::ValidWispnet(server, connect) => {
+		ResolvedPacket::ValidWispnet(server, token, connect) => {
 			let resolved = connect.clone();
-			let Ok(stream) = route_wispnet(server, connect).await else {
+			let Ok(stream) = route_wispnet(server, token, connect).await else {
 				let _ = ws
 					.close(
 						CloseCode::INTERNAL_SERVER_ERROR,

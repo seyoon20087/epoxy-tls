@@ -18,7 +18,7 @@ use crate::{
 	config::SocketTransport,
 	generate_stats,
 	listener::{ServerStream, ServerStreamExt, ServerStreamRead, ServerStreamWrite},
-	stream::WebSocketStreamWrapper,
+	stream::{redact_wispnet_host, WebSocketStreamWrapper},
 	upgrade::{is_upgrade_request, upgrade},
 	util_chain::{chain, Chain},
 	util_map_err::MapErr,
@@ -56,7 +56,13 @@ impl Display for ServerRouteResult {
 		match self {
 			Self::Wisp { .. } => write!(f, "Wisp"),
 			Self::Wispnet { .. } => write!(f, "Wispnet"),
-			Self::WsProxy { path, udp, .. } => write!(f, "WsProxy path {path:?} udp {udp:?}"),
+			Self::WsProxy { path, udp, .. } => {
+				// shown in stats: leave out a private wispnet server's access token
+				let (prefix, target) = path.rsplit_once('/').unwrap_or(("", path));
+				let (host, port) = target.split_once(':').unwrap_or((target, ""));
+				let path = format!("{prefix}/{}:{port}", redact_wispnet_host(host));
+				write!(f, "WsProxy path {path:?} udp {udp:?}")
+			}
 		}
 	}
 }

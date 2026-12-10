@@ -32,6 +32,8 @@ struct WispnetClient {
 	mux: Arc<ClientMux<WispStreamWrite>>,
 	id: String,
 	private: bool,
+	/// Needed to open a stream to this server when it is private.
+	token: u128,
 }
 
 lazy_static! {
@@ -40,13 +42,17 @@ lazy_static! {
 
 // payload:
 // client (acting like wisp server) sends a bool saying if it wants to be private or not
-// server (acting like wisp client) sends a u32 client id
+// server (acting like wisp client) sends a u32 client id followed by a u128 access token
+//
+// streams reach a client through the host `<base64>.wisp`, where the base64 decodes to the
+// decimal client id. A private client is only reachable with its token: the base64 then decodes
+// to `<decimal id>-<token as hex>`. The 32 bit id alone can be guessed.
 //
 // packets:
 // client sends a 0xF1 on stream id 0 with no body to probe
 // server sends back a 0xF1 on stream id 0 with a body of a bunch of u32s for each public client
 
-struct WispnetServerProtocolExtensionBuilder(u32);
+struct WispnetServerProtocolExtensionBuilder(u32, u128);
 impl WispnetServerProtocolExtensionBuilder {
 	const ID: u8 = 0xF1;
 }
@@ -65,16 +71,16 @@ impl ProtocolExtensionBuilder for WispnetServerProtocolExtensionBuilder {
 		if bytes.remaining() < 1 {
 			return Err(WispError::PacketTooSmall);
 		};
-		Ok(WispnetServerProtocolExtension(self.0, bytes.get_u8() != 0).into())
+		Ok(WispnetServerProtocolExtension(self.0, bytes.get_u8() != 0, self.1).into())
 	}
 
 	fn build_to_extension(&mut self, _: Role) -> Result<AnyProtocolExtension, WispError> {
-		Ok(WispnetServerProtocolExtension(self.0, false).into())
+		Ok(WispnetServerProtocolExtension(self.0, false, self.1).into())
 	}
 }
 
 #[derive(Debug, Copy, Clone)]
-struct WispnetServerProtocolExtension(u32, pub bool);
+struct WispnetServerProtocolExtension(u32, pub bool, u128);
 impl WispnetServerProtocolExtension {
 	const ID: u8 = 0xF1;
 }
@@ -93,6 +99,8 @@ impl ProtocolExtension for WispnetServerProtocolExtension {
 	fn encode(&self) -> Bytes {
 		let mut out = BytesMut::new();
 		out.put_u32_le(self.0);
+		// always sent: this is encoded before the client's private flag has been read
+		out.put_u128_le(self.2);
 		out.freeze()
 	}
 
@@ -145,7 +153,11 @@ impl ProtocolExtension for WispnetServerProtocolExtension {
 /// How long a wispnet peer gets to accept a new stream.
 const WISPNET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub async fn route_wispnet(server: u32, packet: ConnectPacket) -> Result<ClientStream> {
+pub async fn route_wispnet(
+	server: u32,
+	token: Option<u128>,
+	packet: ConnectPacket,
+) -> Result<ClientStream> {
 	// Copy what we need out and release the global lock *before* talking to the peer. A peer
 	// that stops reading would otherwise leave `new_stream` pending with the lock held, freezing
 	// wispnet routing, registration and cleanup for everyone.
@@ -153,6 +165,8 @@ pub async fn route_wispnet(server: u32, packet: ConnectPacket) -> Result<ClientS
 		.lock()
 		.await
 		.get(&server)
+		// a wrong token looks the same as a missing server
+		.filter(|x| !x.private || token == Some(x.token))
 		.map(|x| (x.mux.clone(), x.id.clone()))
 	else {
 		return Ok(ClientStream::NoResolvedAddrs);
@@ -250,11 +264,11 @@ async fn new_wispnet_id() -> u32 {
 
 pub async fn handle_wispnet(stream: WispResult, id: String) -> Result<()> {
 	let (read, write) = stream;
-	// Random rather than sequential: "private" servers are only hidden from the listing, so a
-	// counter would let anyone reach them by trying 0, 1, 2, ... The protocol caps ids at u32.
 	let net_id = new_wispnet_id().await;
+	// 122 random bits from the OS
+	let token = Uuid::new_v4().as_u128();
 
-	let extensions = vec![WispnetServerProtocolExtensionBuilder(net_id).into()];
+	let extensions = vec![WispnetServerProtocolExtensionBuilder(net_id, token).into()];
 
 	let (mux, fut) = tokio::time::timeout(super::HANDSHAKE_TIMEOUT, async {
 		Box::pin(
@@ -288,6 +302,7 @@ pub async fn handle_wispnet(stream: WispResult, id: String) -> Result<()> {
 			mux: Arc::new(mux),
 			id: id.clone(),
 			private: is_private,
+			token,
 		},
 	);
 	drop(servers);

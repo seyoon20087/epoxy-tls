@@ -102,9 +102,9 @@ async fn resolve_stream(
 			};
 			(stream, resolved)
 		}
-		ResolvedPacket::ValidWispnet(server, connect) => {
+		ResolvedPacket::ValidWispnet(server, token, connect) => {
 			let resolved = connect.clone();
-			let Ok(stream) = route_wispnet(server, connect).await else {
+			let Ok(stream) = route_wispnet(server, token, connect).await else {
 				let _ = muxstream.close(CloseReason::ServerStreamUnreachable).await;
 				return None;
 			};

@@ -4,7 +4,7 @@ use serde::Serialize;
 use tokio::{sync::Mutex, time::Instant};
 use wisp_mux::packet::{ConnectPacket, StreamType};
 
-use crate::{CLIENTS, CONFIG};
+use crate::{stream::redact_wispnet_host, CLIENTS, CONFIG};
 
 fn format_stream_type(stream_type: StreamType) -> &'static str {
 	match stream_type {
@@ -39,8 +39,8 @@ impl From<(ConnectPacket, ConnectPacket)> for StreamStats {
 	fn from(value: (ConnectPacket, ConnectPacket)) -> Self {
 		Self {
 			stream_type: format_stream_type(value.0.stream_type).to_string(),
-			requested: format!("{}:{}", value.0.host, value.0.port),
-			resolved: format!("{}:{}", value.1.host, value.1.port),
+			requested: format!("{}:{}", redact_wispnet_host(&value.0.host), value.0.port),
+			resolved: format!("{}:{}", redact_wispnet_host(&value.1.host), value.1.port),
 		}
 	}
 }
