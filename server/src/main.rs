@@ -36,6 +36,8 @@ mod limits;
 #[doc(hidden)]
 mod listener;
 #[doc(hidden)]
+mod proxy;
+#[doc(hidden)]
 mod route;
 #[doc(hidden)]
 mod stats;

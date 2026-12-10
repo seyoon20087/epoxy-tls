@@ -180,6 +180,18 @@ fn serialize_redacted_passwords<S: serde::Serializer>(
 	map.end()
 }
 
+/// Never write proxy credentials out (serialized config is served by the stats endpoint).
+#[doc(hidden)]
+fn serialize_redacted_proxy<S: serde::Serializer>(
+	proxy: &Option<String>,
+	serializer: S,
+) -> Result<S::Ok, S::Error> {
+	match proxy {
+		Some(x) => serializer.serialize_some(&crate::proxy::redact(x)),
+		None => serializer.serialize_none(),
+	}
+}
+
 #[doc(hidden)]
 fn default_motd() -> String {
 	// no version/commit here: the MOTD goes to every client before authentication, and an exact
@@ -251,6 +263,17 @@ pub struct StreamConfig {
 
 	/// DNS servers to resolve with. Will default to system configuration.
 	pub dns_servers: Vec<IpAddr>,
+
+	/// Upstream proxy for outbound TCP streams, e.g. `socks5h://user:pass@127.0.0.1:9050`.
+	/// Schemes: `socks4`, `socks4a`, `socks5`, `socks5h`, `http` (CONNECT). With `socks4a` and
+	/// `socks5h` the proxy resolves hostnames, so the loopback/global/non-global/multicast IP
+	/// checks only apply to IP-literal hosts; host regexes and port rules still apply. UDP
+	/// streams are refused while a proxy is set.
+	#[serde(
+		skip_serializing_if = "Option::is_none",
+		serialize_with = "serialize_redacted_proxy"
+	)]
+	pub proxy: Option<String>,
 
 	/// Whether or not to allow connections to IP addresses.
 	pub allow_direct_ip: bool,
@@ -356,6 +379,8 @@ pub async fn validate_config_cache() {
 	CONFIG.wisp.to_opts().await.unwrap();
 	// constructs resolver
 	RESOLVER.clear_cache();
+	// parses proxy url
+	let _ = &*crate::proxy::PROXY;
 }
 
 impl StatsEndpoint {
@@ -508,6 +533,7 @@ impl Default for StreamConfig {
 			allow_twisp: false,
 
 			dns_servers: Vec::new(),
+			proxy: None,
 
 			allow_direct_ip: true,
 			allow_loopback: true,

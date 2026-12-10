@@ -20,6 +20,7 @@ use wisp_mux::{
 };
 
 use crate::{
+	proxy::{ProxyConfig, PROXY},
 	route::WispStreamWrite,
 	ws_limit::{PingFlood, PingLimiter},
 	CONFIG, RESOLVER,
@@ -225,7 +226,8 @@ impl ClientStream {
 			..packet
 		};
 
-		if !CONFIG.stream.allow_udp && packet.stream_type == StreamType::Udp {
+		// UDP can't go through the proxy, and going direct would leak the server's address
+		if (!CONFIG.stream.allow_udp || PROXY.is_some()) && packet.stream_type == StreamType::Udp {
 			return Ok(ResolvedPacket::Blocked);
 		}
 
@@ -267,6 +269,11 @@ impl ClientStream {
 			return Ok(ResolvedPacket::Blocked);
 		}
 
+		// remote-DNS proxies resolve hostnames themselves; IP literals still get the IP checks
+		if PROXY.as_ref().is_some_and(ProxyConfig::remote_dns) && !is_ip_literal(&packet.host) {
+			return Ok(ResolvedPacket::Valid(packet));
+		}
+
 		let packet = RESOLVER
 			.resolve(packet.host)
 			.await
@@ -306,11 +313,17 @@ impl ClientStream {
 	pub async fn connect(packet: ConnectPacket) -> anyhow::Result<Self> {
 		match packet.stream_type {
 			StreamType::Tcp => {
-				let ipaddr =
-					IpAddr::from_str(&packet.host).context("failed to parse hostname as ipaddr")?;
-				let stream = TcpStream::connect(SocketAddr::new(ipaddr, packet.port))
-					.await
-					.with_context(|| format!("failed to connect to host {}", packet.host))?;
+				let stream = if let Some(proxy) = &*PROXY {
+					crate::proxy::connect(proxy, &packet.host, packet.port)
+						.await
+						.with_context(|| format!("failed to connect to host {} via proxy", packet.host))?
+				} else {
+					let ipaddr = IpAddr::from_str(&packet.host)
+						.context("failed to parse hostname as ipaddr")?;
+					TcpStream::connect(SocketAddr::new(ipaddr, packet.port))
+						.await
+						.with_context(|| format!("failed to connect to host {}", packet.host))?
+				};
 
 				if CONFIG.stream.tcp_nodelay {
 					stream
@@ -321,7 +334,7 @@ impl ClientStream {
 				Ok(ClientStream::Tcp(stream))
 			}
 			StreamType::Udp => {
-				if !CONFIG.stream.allow_udp {
+				if !CONFIG.stream.allow_udp || PROXY.is_some() {
 					return Ok(ClientStream::Blocked);
 				}
 
