@@ -238,6 +238,14 @@ pub fn redact_wispnet_host(host: &str) -> String {
 	}
 }
 
+/// A packet as shown in logs: see [`redact_wispnet_host`].
+pub fn redact_packet(packet: &ConnectPacket) -> ConnectPacket {
+	ConnectPacket {
+		host: redact_wispnet_host(&packet.host),
+		..packet.clone()
+	}
+}
+
 pub enum ResolvedPacket {
 	Valid(ConnectPacket),
 	/// Wispnet server id, access token (required for private servers), packet.
@@ -250,7 +258,7 @@ pub enum ResolvedPacket {
 impl ClientStream {
 	pub async fn resolve(packet: ConnectPacket) -> anyhow::Result<ResolvedPacket> {
 		if CONFIG.wisp.has_wispnet() && packet.host.ends_with(".wisp") {
-			debug!("routing {:?} through wispnet", packet);
+			debug!("routing {:?} through wispnet", redact_packet(&packet));
 			let (server_id, token) =
 				parse_wispnet_host(&packet.host).context("invalid wispnet host")?;
 			return Ok(ResolvedPacket::ValidWispnet(server_id, token, packet));
@@ -426,6 +434,9 @@ impl ClientStream {
 				};
 				let cmd = pty_process::Command::new(program)
 					.args(args)
+					// the stream future is cancelled when the client disconnects, which skips
+					// the kill at the end of `handle_twisp`
+					.kill_on_drop(true)
 					.spawn(pts)?;
 
 				Ok(ClientStream::Pty(cmd, pty))
@@ -562,6 +573,14 @@ mod tests {
 		assert_eq!(redact_wispnet_host(&host("42-ff")), host("42"));
 		assert_eq!(redact_wispnet_host(&host("42")), host("42"));
 		assert_eq!(redact_wispnet_host("example.com"), "example.com");
+
+		let packet = ConnectPacket {
+			stream_type: StreamType::Tcp,
+			host: host("42-ff"),
+			port: 80,
+		};
+		let redacted = redact_packet(&packet);
+		assert_eq!((redacted.host, redacted.port), (host("42"), 80));
 	}
 
 	#[test]

@@ -32,7 +32,7 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 use crate::{
 	route::{WispResult, WispStreamWrite, WispWsStreamWrite},
 	limits,
-	stream::{ClientStream, ResolvedPacket},
+	stream::{redact_packet, ClientStream, ResolvedPacket},
 	CLIENTS, CONFIG,
 };
 
@@ -273,7 +273,7 @@ async fn handle_stream(
 	>,
 ) {
 	let uuid = Uuid::new_v4();
-	debug!("[{id}] [{uuid}] stream requested: {connect:?}");
+	debug!("[{id}] [{uuid}] stream requested: {:?}", redact_packet(&connect));
 
 	let Some((requested_stream, resolved_stream, stream)) = select! (
 		x = resolve_stream(connect, &muxstream) => x,
@@ -284,7 +284,7 @@ async fn handle_stream(
 		return;
 	};
 
-	debug!("[{id}] [{uuid}] stream resolved and connected: {resolved_stream:?}");
+	debug!("[{id}] [{uuid}] stream resolved and connected: {:?}", redact_packet(&resolved_stream));
 
 	if let Some(client) = CLIENTS.lock().await.get(&id) {
 		client
@@ -409,7 +409,7 @@ pub async fn handle_wisp(stream: WispResult, is_v2: bool, id: String) -> anyhow:
 		while set.try_join_next().is_some() {}
 
 		let Some(permits) = limits::try_acquire(client_limit.as_ref()) else {
-			debug!("[{id}] stream limit reached, rejecting {connect:?}");
+			debug!("[{id}] stream limit reached, rejecting {:?}", redact_packet(&connect));
 			set.spawn(async move {
 				let _ = stream.close(CloseReason::ServerStreamThrottled).await;
 			});

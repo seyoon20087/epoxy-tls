@@ -131,7 +131,8 @@ where
 		return non_ws_resp();
 	}
 
-	trace!("recieved request {:?}", req);
+	// headers only: a wsproxy path can carry a private wispnet server's access token
+	trace!("recieved request with headers {:?}", req.headers());
 
 	if !CONFIG.server.allowed_origins.is_empty() {
 		if let Some(origin) = req.headers().get(hyper::header::ORIGIN) {

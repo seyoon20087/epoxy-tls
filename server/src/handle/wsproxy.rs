@@ -12,7 +12,7 @@ use wisp_mux::packet::{CloseReason, ConnectPacket, StreamType};
 
 use crate::{
 	handle::wisp::wispnet::route_wispnet,
-	stream::{ClientStream, ResolvedPacket, WebSocketFrame, WebSocketStreamWrapper},
+	stream::{redact_packet, ClientStream, ResolvedPacket, WebSocketFrame, WebSocketStreamWrapper},
 	CLIENTS, CONFIG,
 };
 
@@ -134,7 +134,10 @@ pub async fn handle_wsproxy(
 
 	debug!(
 		"new wsproxy client id {:?} connected: (stream uuid {:?}) {:?} {:?}",
-		id, uuid, requested_stream, resolved_stream
+		id,
+		uuid,
+		redact_packet(&requested_stream),
+		redact_packet(&resolved_stream)
 	);
 
 	if let Some(client) = CLIENTS.lock().await.get(&id) {
