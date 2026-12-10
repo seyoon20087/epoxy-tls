@@ -66,12 +66,13 @@ async fn copy_fast(
 	let mut muxrx = muxrx.compat();
 	let mut muxtx = muxtx.compat_write();
 
-	let (tcprx, mut tcptx) = tcp.into_split();
+	let (tcprx, tcptx) = tcp.into_split();
 
 	#[cfg(feature = "speed-limit")]
 	let tcprx = read_limit.limit(tcprx);
 	#[cfg(feature = "speed-limit")]
-	let mut tcptx = write_limit.limit(tcptx);
+	let tcptx = write_limit.limit(tcptx);
+	let mut tcptx = tcptx;
 
 	let mut tcprx = BufReader::with_capacity(CONFIG.stream.buffer_size, tcprx);
 
