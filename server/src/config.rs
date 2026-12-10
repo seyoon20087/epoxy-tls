@@ -299,24 +299,29 @@ pub struct StreamConfig {
 	/// Whether or not to allow connections to non-globally-routable IP addresses.
 	pub allow_non_global: bool,
 
-	/// Regex whitelist of hosts for TCP connections.
+	/// Regex exceptions to `block_tcp_hosts` and `block_hosts` for TCP connections. Allow rules
+	/// only override block rules and restrict nothing on their own: for an allowlist, also set
+	/// the block rule to match everything (`block_hosts = [".*"]`).
 	pub allow_tcp_hosts: Vec<String>,
-	/// Regex blacklist of hosts for TCP connections.
+	/// Regex blocklist of hosts for TCP connections.
 	pub block_tcp_hosts: Vec<String>,
 
-	/// Regex whitelist of hosts for UDP connections.
+	/// Regex exceptions to `block_udp_hosts` and `block_hosts` for UDP connections. See
+	/// `allow_tcp_hosts`.
 	pub allow_udp_hosts: Vec<String>,
-	/// Regex blacklist of hosts for UDP connections.
+	/// Regex blocklist of hosts for UDP connections.
 	pub block_udp_hosts: Vec<String>,
 
-	/// Regex whitelist of hosts.
+	/// Regex exceptions to `block_hosts`. See `allow_tcp_hosts`.
 	pub allow_hosts: Vec<String>,
-	/// Regex blacklist of hosts.
+	/// Regex blocklist of hosts. Also matched against the address a host resolves to.
 	pub block_hosts: Vec<String>,
 
-	/// Range whitelist of ports. Format is `[lower_bound, upper_bound]`.
+	/// Port ranges exempt from `block_ports`. Format is `[lower_bound, upper_bound]`. Like the
+	/// host allow rules, this restricts nothing on its own: for an allowlist, also set
+	/// `block_ports = [[0, 65535]]`.
 	pub allow_ports: Vec<Vec<u16>>,
-	/// Range blacklist of ports. Format is `[lower_bound, upper_bound]`.
+	/// Range blocklist of ports. Format is `[lower_bound, upper_bound]`.
 	pub block_ports: Vec<Vec<u16>>,
 
 	/// Max streams one client connection may have open at once (0 = unlimited). Streams over
