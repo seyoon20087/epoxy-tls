@@ -220,7 +220,11 @@ fn is_default_motd(str: &String) -> bool {
 pub struct WispConfig {
 	/// Allow legacy wsproxy connections.
 	pub allow_wsproxy: bool,
-	/// Buffer size advertised to the client.
+	/// Buffer size advertised to the client, in messages per stream. While an upstream is not
+	/// reading, a client may keep this many messages of up to `server.max_message_size` bytes
+	/// queued per stream, so server memory is bounded by `buffer_size * max_message_size`
+	/// times `stream.max_streams_per_client` (per client) or `stream.max_outbound_connections`
+	/// (in total).
 	pub buffer_size: u32,
 	/// Prefix of Wisp server. Do NOT add a trailing slash here.
 	pub prefix: String,
@@ -325,7 +329,8 @@ pub struct StreamConfig {
 	pub block_ports: Vec<Vec<u16>>,
 
 	/// Max streams one client connection may have open at once (0 = unlimited). Streams over
-	/// the limit are closed with `ServerStreamThrottled`.
+	/// the limit are closed with `ServerStreamThrottled`. Each stream can hold up to
+	/// `wisp.buffer_size * server.max_message_size` bytes queued (see `wisp.buffer_size`).
 	pub max_streams_per_client: usize,
 	/// Max upstream streams/connections across all clients (0 = unlimited). Set this below the
 	/// process file descriptor limit so clients can't exhaust it.
@@ -474,6 +479,18 @@ impl WispConfig {
 	#[doc(hidden)]
 	pub fn has_wispnet(&self) -> bool {
 		self.extensions.contains(&ProtocolExtension::Wispnet)
+	}
+
+	/// Whether clients must authenticate. An auth extension that is not required can simply be
+	/// skipped by the client, which then gets full access.
+	#[doc(hidden)]
+	pub fn auth_required(&self) -> bool {
+		self.wisp_v2
+			&& match self.auth_extension {
+				Some(ProtocolExtensionAuth::Password) => self.password_extension_required,
+				Some(ProtocolExtensionAuth::Certificate) => self.certificate_extension_required,
+				None => false,
+			}
 	}
 
 	#[doc(hidden)]
@@ -689,4 +706,24 @@ pub struct Cli {
 	/// Show default config and exit.
 	#[arg(long)]
 	pub default_config: bool,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn auth_required_needs_a_required_extension() {
+		let cfg = |auth, required| WispConfig {
+			auth_extension: auth,
+			password_extension_required: required,
+			certificate_extension_required: required,
+			..WispConfig::default()
+		};
+		assert!(!cfg(None, true).auth_required());
+		assert!(cfg(Some(ProtocolExtensionAuth::Password), true).auth_required());
+		assert!(!cfg(Some(ProtocolExtensionAuth::Password), false).auth_required());
+		assert!(cfg(Some(ProtocolExtensionAuth::Certificate), true).auth_required());
+		assert!(!cfg(Some(ProtocolExtensionAuth::Certificate), false).auth_required());
+	}
 }

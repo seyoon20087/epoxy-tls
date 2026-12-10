@@ -166,6 +166,31 @@ fn binds_beyond_loopback((ty, addr): &BindAddr) -> bool {
 			.map_or(true, |x| !x.ip().is_loopback())
 }
 
+/// Most bytes clients can keep queued while upstreams are not reading: (per stream, per client,
+/// in total). A limit of 0 (unlimited) counts as 0 here; the caller warns about it separately.
+#[doc(hidden)]
+fn buffered_worst_case(
+	buffer_size: u32,
+	max_message_size: usize,
+	max_streams_per_client: usize,
+	max_outbound_connections: usize,
+) -> (u64, u64, u64) {
+	let per_stream = u64::from(buffer_size).saturating_mul(max_message_size as u64);
+	(
+		per_stream,
+		per_stream.saturating_mul(max_streams_per_client as u64),
+		per_stream.saturating_mul(max_outbound_connections as u64),
+	)
+}
+
+/// Physical memory in bytes, from `/proc/meminfo`.
+#[doc(hidden)]
+fn mem_total() -> Option<u64> {
+	let meminfo = read_to_string("/proc/meminfo").ok()?;
+	let kb = meminfo.lines().find_map(|x| x.strip_prefix("MemTotal:"))?;
+	kb.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?.checked_mul(1024)
+}
+
 #[doc(hidden)]
 async fn async_init() {
 	#[cfg(feature = "tokio-console")]
@@ -199,9 +224,27 @@ async fn async_init() {
 			warn!("the file descriptor limit ({soft}) is not above server.max_connections + stream.max_outbound_connections ({wanted}, 0 = unlimited): clients can use up every descriptor before those limits apply; raise the limit (ulimit -n / LimitNOFILE) or lower them");
 		}
 	}
+	let (per_stream, per_client, total) = buffered_worst_case(
+		CONFIG.wisp.buffer_size,
+		CONFIG.server.max_message_size,
+		CONFIG.stream.max_streams_per_client,
+		CONFIG.stream.max_outbound_connections,
+	);
+	// without /proc/meminfo, assume a small machine
+	let ram = mem_total().unwrap_or(4 << 30);
+	if CONFIG.stream.max_streams_per_client == 0
+		|| CONFIG.stream.max_outbound_connections == 0
+		|| total > ram
+	{
+		let mib = |x: u64| x >> 20;
+		warn!("clients whose upstreams stop reading can keep up to {} MiB queued per stream (wisp.buffer_size * server.max_message_size), {} MiB per client (* stream.max_streams_per_client) and {} MiB in total (* stream.max_outbound_connections; 0 = unlimited), which is more than this machine's memory ({} MiB); lower those limits, and set server.max_connections_per_ip so one host can't open many clients", mib(per_stream), mib(per_client), mib(total), mib(ram));
+	}
+	if CONFIG.wisp.auth_extension.is_some() && !CONFIG.wisp.auth_required() {
+		warn!("a Wisp auth extension is configured but not required: clients that skip authentication get full access");
+	}
 	#[cfg(feature = "twisp")]
-	if CONFIG.stream.allow_twisp && CONFIG.wisp.auth_extension.is_none() {
-		warn!("allow_twisp is set without a Wisp auth extension: any client can run arbitrary commands as the server user");
+	if CONFIG.stream.allow_twisp && !CONFIG.wisp.auth_required() {
+		warn!("allow_twisp is set without a required Wisp auth extension: any client can run arbitrary commands as the server user");
 	}
 
 	info!(
@@ -435,6 +478,26 @@ fn handle_stream(stream: ServerRouteResult, id: String, permit: limits::Connecti
 mod tests {
 	use super::*;
 	use config::SocketType;
+
+	#[test]
+	fn buffered_worst_case_of_defaults() {
+		let (wisp, server, stream) = (
+			config::WispConfig::default(),
+			config::ServerConfig::default(),
+			config::StreamConfig::default(),
+		);
+		assert_eq!(
+			buffered_worst_case(
+				wisp.buffer_size,
+				server.max_message_size,
+				stream.max_streams_per_client,
+				stream.max_outbound_connections
+			),
+			(8 << 20, 2 << 30, 128 << 30)
+		);
+		assert_eq!(buffered_worst_case(u32::MAX, usize::MAX, 2, 2).2, u64::MAX);
+		assert!(mem_total().is_none_or(|x| x > 0));
+	}
 
 	#[test]
 	fn bind_beyond_loopback() {
