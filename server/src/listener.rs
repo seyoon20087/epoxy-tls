@@ -343,7 +343,10 @@ impl ServerListener {
 		}
 		// create the socket with no access at all, then chmod: binding under the normal umask
 		// leaves a window where local users outside the configured mode can connect. The umask
-		// is process-wide, so there is no await until it is restored.
+		// is process-wide, so there is no await until it is restored, and the lock keeps another
+		// thread's bind from interleaving its own swap (which could restore the wrong umask).
+		static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+		let umask_guard = UMASK_LOCK.lock().unwrap();
 		let old_umask = CONFIG
 			.server
 			.unix_socket_permissions
@@ -352,6 +355,7 @@ impl ServerListener {
 		if let Some(old_umask) = old_umask {
 			nix::sys::stat::umask(old_umask);
 		}
+		drop(umask_guard);
 		let listener = listener
 			.with_context(|| format!("failed to bind to unix socket at `{}`", bind.1))?;
 		if let Some(mode) = CONFIG.server.unix_socket_permissions {
