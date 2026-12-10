@@ -340,6 +340,10 @@ async fn listen_wisp() -> Result<()> {
 		let stats_endpoint = stats_endpoint.clone();
 		match listener.accept().await {
 			Ok((stream, client_id)) => {
+				let Some(permit) = limits::try_acquire_connection() else {
+					debug!("dropping client {client_id:?}: max_connections reached");
+					continue;
+				};
 				tokio::spawn(async move {
 					let stream = match stream.finish().await {
 						Ok(stream) => stream,
@@ -359,7 +363,7 @@ async fn listen_wisp() -> Result<()> {
 							};
 
 							trace!("routed {:?}: {}", client_id, stream);
-							handle_stream(stream, client_id);
+							handle_stream(stream, client_id, permit);
 						},
 					))
 					.await;
@@ -385,8 +389,9 @@ async fn accept_error_backoff() {
 }
 
 #[doc(hidden)]
-fn handle_stream(stream: ServerRouteResult, id: String) {
+fn handle_stream(stream: ServerRouteResult, id: String, permit: limits::ConnectionPermit) {
 	tokio::spawn(async move {
+		let _permit = permit;
 		CLIENTS.lock().await.insert(
 			id.clone(),
 			(Mutex::new(HashMap::new()), format!("{stream}")),

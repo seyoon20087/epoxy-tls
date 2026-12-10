@@ -139,6 +139,10 @@ pub struct ServerConfig {
 
 	/// Max WebSocket message (or length-delimited frame) size that can be recieved.
 	pub max_message_size: usize,
+	/// Max client connections open at once (0 = unlimited). Connections over the limit are
+	/// closed as soon as they are accepted. Keep this plus `stream.max_outbound_connections`
+	/// below the process file descriptor limit.
+	pub max_connections: usize,
 
 	/// Server log level.
 	pub log_level: LevelFilter,
@@ -419,6 +423,7 @@ impl Default for ServerConfig {
 			allowed_origins: Vec::new(),
 
 			max_message_size: 64 * 1024,
+			max_connections: 4096,
 
 			log_level: LevelFilter::Info,
 			runtime: RuntimeFlavor::default(),
@@ -561,7 +566,7 @@ impl Default for StreamConfig {
 			block_ports: Vec::new(),
 
 			max_streams_per_client: 256,
-			max_outbound_connections: 0,
+			max_outbound_connections: 16384,
 		}
 	}
 }

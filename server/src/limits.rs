@@ -15,6 +15,24 @@ lazy_static! {
 	};
 }
 
+lazy_static! {
+	static ref INBOUND: Option<Arc<Semaphore>> = match CONFIG.server.max_connections {
+		0 => None,
+		n => Some(Arc::new(Semaphore::new(n))),
+	};
+}
+
+/// Held for a client connection's lifetime. Shared because the route callback is `Clone`.
+pub type ConnectionPermit = Option<Arc<OwnedSemaphorePermit>>;
+
+/// Take a slot from `server.max_connections`. `None` if the server is full.
+pub fn try_acquire_connection() -> Option<ConnectionPermit> {
+	match &*INBOUND {
+		Some(x) => Some(Some(Arc::new(x.clone().try_acquire_owned().ok()?))),
+		None => Some(None),
+	}
+}
+
 /// Per-client stream limiter, from `stream.max_streams_per_client`.
 pub fn new_client_limit() -> Option<Arc<Semaphore>> {
 	match CONFIG.stream.max_streams_per_client {

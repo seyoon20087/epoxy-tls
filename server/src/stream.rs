@@ -7,7 +7,7 @@ use anyhow::Context;
 use base64::{prelude::BASE64_STANDARD, Engine};
 use bytes::BytesMut;
 use cfg_if::cfg_if;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use log::debug;
@@ -401,6 +401,11 @@ impl WebSocketStreamWrapper {
 
 	pub async fn read(&mut self) -> Option<anyhow::Result<WebSocketFrame>> {
 		let frame = self.0.next().await?;
+		// the pong backlog is only a problem while the client isn't reading. This wrapper is used
+		// from one task, so polling the flush here can't steal another task's waker.
+		if matches!(self.0.flush().now_or_never(), Some(Ok(()))) {
+			self.1.flushed();
+		}
 		match frame {
 			Ok(frame) if frame.is_binary() || frame.is_text() => {
 				Some(Ok(WebSocketFrame::Data(frame.into_payload().into())))
@@ -413,7 +418,9 @@ impl WebSocketStreamWrapper {
 	}
 
 	pub async fn write(&mut self, data: impl Into<Payload>) -> Result<(), tokio_websockets::Error> {
-		self.0.send(Message::binary(data)).await
+		self.0.send(Message::binary(data)).await?;
+		self.1.flushed();
+		Ok(())
 	}
 
 	pub async fn close(

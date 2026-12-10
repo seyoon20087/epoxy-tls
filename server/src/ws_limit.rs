@@ -4,6 +4,8 @@
 //! that never reads but keeps sending pings makes the server buffer pongs forever (before any
 //! Wisp authentication happens). Browsers can't send pings and well-behaved clients send them
 //! rarely, so anything above a small rate is treated as abuse and the connection is dropped.
+//! The rate alone doesn't bound the queue, so pings received since the last completed flush are
+//! capped too.
 
 use std::{
 	fmt,
@@ -20,6 +22,9 @@ use wisp_mux::{ws::Payload, WispError};
 /// Max pings accepted per window before the connection is closed.
 const MAX_PINGS_PER_WINDOW: u32 = 32;
 const PING_WINDOW: Duration = Duration::from_secs(1);
+/// Max pings accepted since the last completed flush, which bounds the queued pongs (~256 KiB).
+/// Well above what `MAX_PINGS_PER_WINDOW` allows between the server's 30 second pings.
+const MAX_UNFLUSHED_PINGS: u32 = 2048;
 
 #[derive(Debug)]
 pub struct PingFlood;
@@ -34,6 +39,7 @@ impl std::error::Error for PingFlood {}
 pub struct PingLimiter {
 	window_start: Instant,
 	count: u32,
+	unflushed: u32,
 }
 
 impl Default for PingLimiter {
@@ -41,6 +47,7 @@ impl Default for PingLimiter {
 		Self {
 			window_start: Instant::now(),
 			count: 0,
+			unflushed: 0,
 		}
 	}
 }
@@ -54,7 +61,13 @@ impl PingLimiter {
 			self.count = 0;
 		}
 		self.count = self.count.saturating_add(1);
-		self.count <= MAX_PINGS_PER_WINDOW
+		self.unflushed = self.unflushed.saturating_add(1);
+		self.count <= MAX_PINGS_PER_WINDOW && self.unflushed <= MAX_UNFLUSHED_PINGS
+	}
+
+	/// Call when a flush completes: every queued pong has been written out.
+	pub fn flushed(&mut self) {
+		self.unflushed = 0;
 	}
 }
 
@@ -126,7 +139,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sink<Payload> for LimitedWsTransport<S> 
 	}
 
 	fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-		self.ws.poll_flush_unpin(cx).map_err(map_err)
+		<Self as Sink<Message>>::poll_flush(self.as_mut(), cx).map_err(map_err)
 	}
 
 	fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -146,7 +159,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sink<Message> for LimitedWsTransport<S> 
 	}
 
 	fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-		self.ws.poll_flush_unpin(cx)
+		let res = self.ws.poll_flush_unpin(cx);
+		if matches!(res, Poll::Ready(Ok(()))) {
+			self.pings.flushed();
+		}
+		res
 	}
 
 	fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -165,6 +182,21 @@ mod tests {
 			assert!(limiter.record());
 		}
 		assert!(!limiter.record());
+	}
+
+	#[test]
+	fn ping_limiter_caps_unflushed_pings() {
+		let mut limiter = PingLimiter::default();
+		for _ in 0..MAX_UNFLUSHED_PINGS {
+			limiter.window_start -= PING_WINDOW;
+			assert!(limiter.record());
+		}
+		limiter.window_start -= PING_WINDOW;
+		assert!(!limiter.record());
+
+		limiter.flushed();
+		limiter.window_start -= PING_WINDOW;
+		assert!(limiter.record());
 	}
 
 	#[test]
