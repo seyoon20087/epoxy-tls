@@ -189,6 +189,16 @@ async fn async_init() {
 	{
 		warn!("the server is reachable from other machines and clients may connect to its loopback and private network addresses (local services, cloud metadata, internal hosts); set stream.allow_loopback = false and stream.allow_non_global = false unless that is intended");
 	}
+	// each client connection and each upstream stream holds a descriptor
+	let wanted = CONFIG.server.max_connections + CONFIG.stream.max_outbound_connections;
+	if let Ok((soft, _)) = nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE) {
+		if CONFIG.server.max_connections == 0
+			|| CONFIG.stream.max_outbound_connections == 0
+			|| wanted as u64 >= soft
+		{
+			warn!("the file descriptor limit ({soft}) is not above server.max_connections + stream.max_outbound_connections ({wanted}, 0 = unlimited): clients can use up every descriptor before those limits apply; raise the limit (ulimit -n / LimitNOFILE) or lower them");
+		}
+	}
 	#[cfg(feature = "twisp")]
 	if CONFIG.stream.allow_twisp && CONFIG.wisp.auth_extension.is_none() {
 		warn!("allow_twisp is set without a Wisp auth extension: any client can run arbitrary commands as the server user");
@@ -308,8 +318,14 @@ async fn listen_stats(bind_addr: BindAddr) -> Result<()> {
 
 	loop {
 		match stats_listener.accept().await {
-			Ok((stream, _)) => {
+			Ok((stream, _, ip)) => {
+				// same pool as the main listener: stats connections use the same descriptors
+				let Some(permit) = limits::try_acquire_connection(ip) else {
+					debug!("dropping stats client: connection limit reached");
+					continue;
+				};
 				tokio::spawn(async move {
+					let _permit = permit;
 					let res = async { Box::pin(route_stats(stream.finish().await?)).await }.await;
 					if let Err(e) = res {
 						error!("error while routing stats client: {:?}", e);
@@ -339,9 +355,9 @@ async fn listen_wisp() -> Result<()> {
 	loop {
 		let stats_endpoint = stats_endpoint.clone();
 		match listener.accept().await {
-			Ok((stream, client_id)) => {
-				let Some(permit) = limits::try_acquire_connection() else {
-					debug!("dropping client {client_id:?}: max_connections reached");
+			Ok((stream, client_id, ip)) => {
+				let Some(permit) = limits::try_acquire_connection(ip) else {
+					debug!("dropping client {client_id:?}: connection limit reached");
 					continue;
 				};
 				tokio::spawn(async move {

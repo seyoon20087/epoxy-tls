@@ -53,7 +53,8 @@ struct ClientStats {
 
 #[derive(Serialize)]
 struct ServerStats {
-	config: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	config: Option<String>,
 	client_count: usize,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	clients: Option<HashMap<String, ClientStats>>,
@@ -122,7 +123,9 @@ async fn generate_stats_uncached() -> anyhow::Result<String> {
 	drop(clients_locked);
 
 	let stats = ServerStats {
-		config: CONFIG.ser()?,
+		config: (!CONFIG.server.stats_hide_clients)
+			.then(|| CONFIG.ser())
+			.transpose()?,
 		client_count,
 		clients: (!CONFIG.server.stats_hide_clients).then_some(clients),
 		memory,

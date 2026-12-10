@@ -119,11 +119,13 @@ pub struct ServerConfig {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub unix_socket_permissions: Option<u32>,
 
-	/// Where to listen for stats requests over HTTP. Stats are unauthenticated and list every
-	/// connected client's address and destinations, so prefer a separate private bind address
-	/// over a path on the public listener (or set `stats_hide_clients`).
+	/// Where to listen for stats requests over HTTP. Stats are unauthenticated and include the
+	/// server config plus every connected client's address and destinations, so prefer a
+	/// separate private bind address over a path on the public listener (or set
+	/// `stats_hide_clients`).
 	pub stats_endpoint: Option<StatsEndpoint>,
-	/// Leave per-client details (addresses, destinations) out of stats; only a count is shown.
+	/// Leave per-client details (addresses, destinations) and the server config (usernames,
+	/// file paths, host rules) out of stats; only a client count and memory use are shown.
 	pub stats_hide_clients: bool,
 
 	/// Whether or not to search for the x-real-ip or x-forwarded-for headers.
@@ -143,6 +145,11 @@ pub struct ServerConfig {
 	/// closed as soon as they are accepted. Keep this plus `stream.max_outbound_connections`
 	/// below the process file descriptor limit.
 	pub max_connections: usize,
+	/// Max client connections open at once from one IP address (one /64 for IPv6); 0 =
+	/// unlimited. Stops a single host from taking every `max_connections` slot. The address is
+	/// the socket peer, so leave this at 0 behind a reverse proxy (every client would share the
+	/// proxy's address) and limit per IP there instead. Unix socket clients are not limited.
+	pub max_connections_per_ip: usize,
 
 	/// Server log level.
 	pub log_level: LevelFilter,
@@ -424,6 +431,7 @@ impl Default for ServerConfig {
 
 			max_message_size: 64 * 1024,
 			max_connections: 4096,
+			max_connections_per_ip: 0,
 
 			log_level: LevelFilter::Info,
 			runtime: RuntimeFlavor::default(),

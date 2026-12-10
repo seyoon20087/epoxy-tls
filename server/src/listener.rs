@@ -1,6 +1,6 @@
 use std::{
 	io::{BufReader, Cursor},
-	net::SocketAddr,
+	net::{IpAddr, SocketAddr},
 	os::fd::AsFd,
 	path::PathBuf,
 	pin::Pin,
@@ -439,23 +439,26 @@ impl ServerListener {
 		))
 	}
 
-	pub async fn accept(&mut self) -> anyhow::Result<(PendingStream, String)> {
+	/// Returns the connection, its client id, and the peer's IP address if it has one.
+	pub async fn accept(&mut self) -> anyhow::Result<(PendingStream, String, Option<IpAddr>)> {
 		match self {
 			Self::Tcp(x) => {
 				let (x, y) = Self::accept_tcp(x).await?;
-				Ok((PendingStream::Ready(Quintet::One(x)), y))
+				let ip = x.peer_addr().ok().map(|x| x.ip());
+				Ok((PendingStream::Ready(Quintet::One(x)), y, ip))
 			}
 			Self::TlsTcp(tcp, tls) => {
 				let (x, y) = Self::accept_tcp(tcp).await?;
-				Ok((PendingStream::TlsTcp(x, tls.clone()), y))
+				let ip = x.peer_addr().ok().map(|x| x.ip());
+				Ok((PendingStream::TlsTcp(x, tls.clone()), y, ip))
 			}
 			Self::Unix(x) => {
 				let (x, y) = Self::accept_unix(x).await?;
-				Ok((PendingStream::Ready(Quintet::Three(x)), y))
+				Ok((PendingStream::Ready(Quintet::Three(x)), y, None))
 			}
 			Self::TlsUnix(unix, tls) => {
 				let (x, y) = Self::accept_unix(unix).await?;
-				Ok((PendingStream::TlsUnix(x, tls.clone()), y))
+				Ok((PendingStream::TlsUnix(x, tls.clone()), y, None))
 			}
 			Self::File(path) => {
 				if let Some(path) = path.take() {
@@ -502,6 +505,7 @@ impl ServerListener {
 					Ok((
 						PendingStream::Ready(Quintet::Five(Duplex::new(rx, tx))),
 						path.to_string_lossy().to_string(),
+						None,
 					))
 				} else {
 					std::future::pending().await
