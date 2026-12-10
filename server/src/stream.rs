@@ -30,6 +30,38 @@ fn match_addr(str: &str, allowed: &RegexSet, blocked: &RegexSet) -> bool {
 	blocked.is_match(str) && !allowed.is_match(str)
 }
 
+/// Whether the host rules block `host`: a type-specific block rule unless a type-specific allow
+/// rule matches, or a general block rule unless a general or type-specific allow rule matches.
+fn host_blocked(
+	host: &str,
+	type_allowed: &RegexSet,
+	type_blocked: &RegexSet,
+	allowed: &RegexSet,
+	blocked: &RegexSet,
+) -> bool {
+	match_addr(host, type_allowed, type_blocked)
+		// allow stream type whitelists through
+		|| (match_addr(host, allowed, blocked) && !type_allowed.is_match(host))
+}
+
+fn rules_block(host: &str, stream_type: StreamType) -> bool {
+	host_blocked(
+		host,
+		allowed_set(stream_type),
+		blocked_set(stream_type),
+		CONFIG.stream.allowed_hosts(),
+		CONFIG.stream.blocked_hosts(),
+	)
+}
+
+/// Whether `host` only has characters the host rules see the same way the resolver does. The
+/// resolver (or a remote-DNS proxy) folds non-ASCII spellings to ASCII (UTS46) and decodes
+/// backslash escapes (`ex\ample.com`, `\145xample.com`), either of which would let another
+/// spelling of a blocked name past the host regexes. IDNs still work in their `xn--` form.
+fn is_plain_host(host: &str) -> bool {
+	host.is_ascii() && !host.contains('\\')
+}
+
 fn allowed_set(stream_type: StreamType) -> &'static RegexSet {
 	match stream_type {
 		StreamType::Tcp => CONFIG.stream.allowed_tcp_hosts(),
@@ -144,9 +176,10 @@ fn is_ip_literal(host: &str) -> bool {
 
 /// Normalize a hostname before matching it against host regexes, so `EXAMPLE.com.` can't slip
 /// past a rule written for `example.com`. DNS names are case-insensitive and a trailing dot only
-/// marks the name as fully qualified.
+/// marks the name as fully qualified. Every trailing dot goes: stripping one would turn
+/// `example.com..` into the resolvable `example.com.`.
 fn normalize_host(host: &str) -> String {
-	host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
+	host.trim_end_matches('.').to_ascii_lowercase()
 }
 /// The address whose class decides whether a connection is allowed. IPv6 forms that carry an
 /// IPv4 address get checked as that IPv4 address:
@@ -245,10 +278,7 @@ impl ClientStream {
 			..packet
 		};
 
-		// the resolver (or a remote-DNS proxy) folds non-ASCII spellings to ASCII (UTS46), which
-		// would let a fullwidth spelling of a blocked name past the host regexes. IDNs still work
-		// in their `xn--` form.
-		if !packet.host.is_ascii() {
+		if !is_plain_host(&packet.host) {
 			return Ok(ResolvedPacket::Blocked);
 		}
 
@@ -277,23 +307,14 @@ impl ClientStream {
 			}
 		}
 
-		if match_addr(
-			&packet.host,
-			allowed_set(packet.stream_type),
-			blocked_set(packet.stream_type),
-		) {
+		if rules_block(&packet.host, packet.stream_type) {
 			return Ok(ResolvedPacket::Blocked);
 		}
 
-		// allow stream type whitelists through
-		if match_addr(
-			&packet.host,
-			CONFIG.stream.allowed_hosts(),
-			CONFIG.stream.blocked_hosts(),
-		) && !allowed_set(packet.stream_type).is_match(&packet.host)
-		{
-			return Ok(ResolvedPacket::Blocked);
-		}
+		// a name an allow rule names explicitly is exempt from the resolved-address check below,
+		// so `block_hosts = [".*"]` + `allow_hosts = ["example\\.com"]` keeps working
+		let name_allowed = allowed_set(packet.stream_type).is_match(&packet.host)
+			|| CONFIG.stream.allowed_hosts().is_match(&packet.host);
 
 		// remote-DNS proxies resolve hostnames themselves; IP literals still get the IP checks
 		if PROXY.as_ref().is_some_and(ProxyConfig::remote_dns) && !is_ip_literal(&packet.host) {
@@ -310,6 +331,15 @@ impl ClientStream {
 				let addr = addr.to_canonical();
 				// check addresses with an embedded IPv4 address against the IPv4 rules
 				let checked = filter_addr(addr);
+
+				// the host rules also apply to what the name resolved to, or any DNS name (or
+				// other spelling of the address) pointing at a blocked IP would get through
+				if !name_allowed
+					&& (rules_block(&addr.to_string(), packet.stream_type)
+						|| rules_block(&checked.to_string(), packet.stream_type))
+				{
+					return ResolvedPacket::Blocked;
+				}
 
 				if is_local_host(checked) && !CONFIG.stream.allow_loopback {
 					return ResolvedPacket::Blocked;
@@ -539,5 +569,34 @@ mod tests {
 		assert_eq!(normalize_host("EXAMPLE.Com."), "example.com");
 		assert_eq!(normalize_host("example.com"), "example.com");
 		assert_eq!(normalize_host("127.0.0.1"), "127.0.0.1");
+		assert_eq!(normalize_host("example.com.."), "example.com");
+	}
+
+	#[test]
+	fn plain_hosts() {
+		for s in ["example.com", "xn--bcher-kva.example", "127.0.0.1", "::1"] {
+			assert!(is_plain_host(s), "{s}");
+		}
+		for s in ["ex\\ample.com", "\\145xample.com", "ｅxample.com"] {
+			assert!(!is_plain_host(s), "{s}");
+		}
+	}
+
+	#[test]
+	fn host_rules() {
+		let set = |x: &[&str]| RegexSet::new(x).unwrap();
+		let none = set(&[]);
+		let blocked = set(&[r"^169\.254\.169\.254$", r"^example\.com$"]);
+
+		// general block, also used on resolved addresses
+		assert!(host_blocked("169.254.169.254", &none, &none, &none, &blocked));
+		assert!(host_blocked("example.com", &none, &none, &none, &blocked));
+		assert!(!host_blocked("1.1.1.1", &none, &none, &none, &blocked));
+		// general and type-specific allow rules override a general block
+		assert!(!host_blocked("example.com", &none, &none, &set(&["example"]), &blocked));
+		assert!(!host_blocked("example.com", &set(&["example"]), &none, &none, &blocked));
+		// only a type-specific allow rule overrides a type-specific block
+		assert!(host_blocked("example.com", &none, &blocked, &set(&["example"]), &none));
+		assert!(!host_blocked("example.com", &set(&["example"]), &blocked, &none, &none));
 	}
 }
