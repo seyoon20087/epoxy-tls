@@ -10,8 +10,8 @@ use config::{validate_config_cache, BindAddr, Cli, Config, RuntimeFlavor, StatsE
 use futures_util::{future::select_all, FutureExt, TryFutureExt};
 use handle::{handle_wisp, handle_wsproxy, wisp::wispnet::handle_wispnet};
 use hickory_resolver::{
-	config::{NameServerConfigGroup, ResolverConfig},
-	name_server::TokioConnectionProvider,
+	config::{NameServerConfig, ResolverConfig},
+	net::runtime::TokioRuntimeProvider,
 	system_conf::read_system_conf,
 	TokioResolver,
 };
@@ -102,8 +102,10 @@ lazy_static! {
 	#[doc(hidden)]
 	pub static ref RESOLVER: Resolver = {
 		if CONFIG.stream.dns_servers.is_empty() {
-			if let Ok((config, opts)) = read_system_conf() {
-				Resolver::Hickory(TokioResolver::builder_with_config(config, TokioConnectionProvider::default()).with_options(opts).build())
+			if let Ok(resolver) = read_system_conf().and_then(|(config, opts)| {
+				TokioResolver::builder_with_config(config, TokioRuntimeProvider::default()).with_options(opts).build()
+			}) {
+				Resolver::Hickory(resolver)
 			} else {
 				warn!("unable to read system dns configuration. using system dns resolver with no caching");
 				Resolver::System
@@ -112,8 +114,8 @@ lazy_static! {
 			Resolver::Hickory(TokioResolver::builder_with_config(ResolverConfig::from_parts(
 					None,
 					Vec::new(),
-					NameServerConfigGroup::from_ips_clear(&CONFIG.stream.dns_servers, 53, true),
-				), TokioConnectionProvider::default()).build())
+					CONFIG.stream.dns_servers.iter().copied().map(NameServerConfig::udp_and_tcp).collect(),
+				), TokioRuntimeProvider::default()).build().expect("failed to build dns resolver"))
 
 		}
 	};

@@ -19,7 +19,7 @@ ed25519-dalek = { version = "2.1.1", features = ["pem"] }
 env_logger = "0.11.5"
 event-listener = "5.3.1"
 futures-util = "0.3.30"
-hickory-resolver = "0.25.2"
+hickory-resolver = "0.26.2"
 http-body-util = "0.1.2"
 hyper = { version = "1.4.1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.7", features = ["tokio"] }

@@ -226,6 +226,13 @@ impl ClientStream {
 			..packet
 		};
 
+		// the resolver (or a remote-DNS proxy) folds non-ASCII spellings to ASCII (UTS46), which
+		// would let a fullwidth spelling of a blocked name past the host regexes. IDNs still work
+		// in their `xn--` form.
+		if !packet.host.is_ascii() {
+			return Ok(ResolvedPacket::Blocked);
+		}
+
 		// UDP can't go through the proxy, and going direct would leak the server's address
 		if (!CONFIG.stream.allow_udp || PROXY.is_some()) && packet.stream_type == StreamType::Udp {
 			return Ok(ResolvedPacket::Blocked);
