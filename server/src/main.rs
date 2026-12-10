@@ -156,6 +156,16 @@ fn main() -> Result<()> {
 	})
 }
 
+/// Whether the listener is a TCP socket on something other than a loopback address.
+#[doc(hidden)]
+fn binds_beyond_loopback((ty, addr): &BindAddr) -> bool {
+	matches!(ty, config::SocketType::Tcp | config::SocketType::TlsTcp)
+		&& !addr.starts_with("localhost:")
+		&& addr
+			.parse::<std::net::SocketAddr>()
+			.map_or(true, |x| !x.ip().is_loopback())
+}
+
 #[doc(hidden)]
 async fn async_init() {
 	#[cfg(feature = "tokio-console")]
@@ -173,6 +183,11 @@ async fn async_init() {
 	}
 	if CONFIG.wisp.has_wispnet() && CONFIG.wisp.auth_extension.is_some() {
 		warn!("wispnet server registration (?net) is disabled because a Wisp auth extension is configured (wispnet peers cannot authenticate)");
+	}
+	if binds_beyond_loopback(&CONFIG.server.bind)
+		&& (CONFIG.stream.allow_loopback || CONFIG.stream.allow_non_global)
+	{
+		warn!("the server is reachable from other machines and clients may connect to its loopback and private network addresses (local services, cloud metadata, internal hosts); set stream.allow_loopback = false and stream.allow_non_global = false unless that is intended");
 	}
 	#[cfg(feature = "twisp")]
 	if CONFIG.stream.allow_twisp && CONFIG.wisp.auth_extension.is_none() {
@@ -393,4 +408,23 @@ fn handle_stream(stream: ServerRouteResult, id: String) {
 		}
 		CLIENTS.lock().await.remove(&id)
 	});
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use config::SocketType;
+
+	#[test]
+	fn bind_beyond_loopback() {
+		let f = |ty, addr: &str| binds_beyond_loopback(&(ty, addr.to_string()));
+		for addr in ["0.0.0.0:4000", "[::]:4000", "192.168.1.5:80", "example.com:80"] {
+			assert!(f(SocketType::Tcp, addr), "{addr}");
+			assert!(f(SocketType::TlsTcp, addr), "{addr}");
+		}
+		for addr in ["127.0.0.1:4000", "[::1]:4000", "localhost:4000"] {
+			assert!(!f(SocketType::Tcp, addr), "{addr}");
+		}
+		assert!(!f(SocketType::Unix, "/tmp/wisp.sock"));
+	}
 }
