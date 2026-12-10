@@ -6,7 +6,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
-use pty_process::{Pty, Size};
+use pty_process::Pty;
 use tokio::{io::copy, process::Child, select, sync::Mutex};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use wisp_mux::{
@@ -75,7 +75,7 @@ impl ProtocolExtension for TWispServerProtocolExtension {
 			let col = packet.get_u16_le();
 
 			if let Some(pty) = self.0.lock().await.get(&stream_id) {
-				let _ = set_term_size(*pty, Size::new(row, col));
+				let _ = set_term_size(*pty, row, col);
 			}
 		}
 		Ok(())
@@ -106,8 +106,8 @@ impl ProtocolExtensionBuilder for TWispServerProtocolExtensionBuilder {
 	}
 }
 
-fn set_term_size(fd: RawFd, size: Size) -> anyhow::Result<()> {
-	let size = libc::winsize::from(size);
+fn set_term_size(fd: RawFd, row: u16, col: u16) -> anyhow::Result<()> {
+	let size = libc::winsize { ws_row: row, ws_col: col, ws_xpixel: 0, ws_ypixel: 0 };
 	let ret = unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, std::ptr::addr_of!(size)) };
 	if ret == -1 {
 		Err(nix::errno::Errno::from_raw(

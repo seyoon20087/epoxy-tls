@@ -363,14 +363,14 @@ impl ClientStream {
 					.into_iter()
 					.map(Into::into)
 					.collect();
-				let pty = pty_process::Pty::new()?;
+				let (pty, pts) = pty_process::open()?;
 
 				let Some((program, args)) = cmdline.split_first() else {
 					return Ok(ClientStream::Invalid);
 				};
 				let cmd = pty_process::Command::new(program)
 					.args(args)
-					.spawn(&pty.pts()?)?;
+					.spawn(pts)?;
 
 				Ok(ClientStream::Pty(cmd, pty))
 			}
