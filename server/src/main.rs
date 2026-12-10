@@ -172,6 +172,10 @@ async fn async_init() {
 	if CONFIG.wisp.has_wispnet() && CONFIG.wisp.auth_extension.is_some() {
 		warn!("wispnet server registration (?net) is disabled because a Wisp auth extension is configured (wispnet peers cannot authenticate)");
 	}
+	#[cfg(feature = "twisp")]
+	if CONFIG.stream.allow_twisp && CONFIG.wisp.auth_extension.is_none() {
+		warn!("allow_twisp is set without a Wisp auth extension: any client can run arbitrary commands as the server user");
+	}
 
 	info!(
 		"listening on {:?} with runtime flavor {:?} and socket transport {:?}",

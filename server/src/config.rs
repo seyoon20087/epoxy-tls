@@ -257,7 +257,8 @@ pub struct StreamConfig {
 	pub allow_udp: bool,
 	/// Whether or not to enable nonstandard legacy wsproxy UDP streams.
 	pub allow_wsproxy_udp: bool,
-	/// Whether or not to allow `TWisp` streams.
+	/// Whether or not to allow `TWisp` streams. This lets clients run arbitrary commands as the
+	/// server user: only enable it together with a required `auth_extension`.
 	#[cfg(feature = "twisp")]
 	pub allow_twisp: bool,
 
@@ -516,6 +517,11 @@ impl WispConfig {
 				self.buffer_size,
 			))
 		} else {
+			// auth is a Wisp v2 extension: without v2 it would be silently dropped
+			anyhow::ensure!(
+				self.auth_extension.is_none(),
+				"auth_extension requires wisp_v2 = true"
+			);
 			Ok((None, Vec::new(), self.buffer_size))
 		}
 	}

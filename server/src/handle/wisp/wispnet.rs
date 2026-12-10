@@ -198,6 +198,8 @@ pub async fn handle_stream(
 		async_speed_limit::clock::StandardClock,
 	>,
 ) {
+	// created before the insert: the caller cancels this future when the client disconnects
+	let _guard = StreamStatsGuard(mux_id.clone(), uuid);
 	if let Some(client) = CLIENTS.lock().await.get(&mux_id) {
 		client
 			.0
@@ -218,9 +220,20 @@ pub async fn handle_stream(
 	let _ = closer
 		.close(closer.get_close_reason().unwrap_or(CloseReason::Unknown))
 		.await;
+}
 
-	if let Some(client) = CLIENTS.lock().await.get(&mux_id) {
-		client.0.lock().await.remove(&uuid);
+/// Removes a stream from the wispnet peer's stats map on drop, so the entry also goes away when
+/// the stream future is cancelled instead of finishing.
+struct StreamStatsGuard(String, Uuid);
+
+impl Drop for StreamStatsGuard {
+	fn drop(&mut self) {
+		let (mux_id, uuid) = (std::mem::take(&mut self.0), self.1);
+		tokio::spawn(async move {
+			if let Some(client) = CLIENTS.lock().await.get(&mux_id) {
+				client.0.lock().await.remove(&uuid);
+			}
+		});
 	}
 }
 
@@ -286,4 +299,31 @@ pub async fn handle_wispnet(stream: WispResult, id: String) -> Result<()> {
 	WISPNET_SERVERS.lock().await.remove(&net_id);
 
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use wisp_mux::packet::StreamType;
+
+	#[tokio::test]
+	async fn stats_guard_removes_entry_on_drop() {
+		let (id, uuid) = ("stats-guard-test".to_string(), Uuid::new_v4());
+		let packet = ConnectPacket {
+			stream_type: StreamType::Tcp,
+			host: "x".into(),
+			port: 1,
+		};
+		let streams = HashMap::from([(uuid, (packet.clone(), packet))]);
+		CLIENTS
+			.lock()
+			.await
+			.insert(id.clone(), (Mutex::new(streams), String::new()));
+
+		drop(StreamStatsGuard(id.clone(), uuid));
+		tokio::task::yield_now().await;
+
+		let clients = CLIENTS.lock().await;
+		assert!(clients[&id].0.lock().await.is_empty());
+	}
 }
