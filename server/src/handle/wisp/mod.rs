@@ -211,6 +211,10 @@ async fn forward_stream(
 					if let Err(err) = write.write_all(&data[..size]).await {
 						break Err(err.into());
 					}
+					// a write alone only queues the datagram until the next one
+					if let Err(err) = write.flush().await {
+						break Err(err.into());
+					}
 				}
 			};
 			let ret: anyhow::Result<()> = select! {
