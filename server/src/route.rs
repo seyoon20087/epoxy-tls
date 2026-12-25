@@ -98,6 +98,16 @@ fn get_header(headers: &HeaderMap, header: &str) -> Option<String> {
 		.map(ToString::to_string)
 }
 
+/// Rightmost (proxy-appended) entry of a real-IP header, only if it is a valid IP
+/// literal and short. Anything else is dropped so the header can't be used to spoof
+/// or bloat the client id.
+fn ip_from_header(headers: &HeaderMap, header: &str) -> Option<String> {
+	get_header(headers, header)
+		.and_then(|v| v.rsplit(',').next().map(|x| x.trim().to_string()))
+		.filter(|v| v.len() <= 64)
+		.filter(|v| v.parse::<std::net::IpAddr>().is_ok())
+}
+
 enum HttpUpgradeResult {
 	Wisp {
 		has_ws_protocol: bool,
@@ -154,7 +164,8 @@ where
 
 	let headers = req.headers();
 	let ip_header = if CONFIG.server.use_real_ip_headers {
-		get_header(headers, "x-real-ip").or_else(|| get_header(headers, "x-forwarded-for"))
+		ip_from_header(headers, "x-real-ip")
+			.or_else(|| ip_from_header(headers, "x-forwarded-for"))
 	} else {
 		None
 	};

@@ -153,6 +153,11 @@ impl ProtocolExtension for WispnetServerProtocolExtension {
 /// How long a wispnet peer gets to accept a new stream.
 const WISPNET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Compare two u128 tokens without short-circuiting, so timing doesn't leak a prefix.
+fn constant_time_eq_u128(a: u128, b: u128) -> bool {
+	std::hint::black_box(a ^ b) == 0
+}
+
 pub async fn route_wispnet(
 	server: u32,
 	token: Option<u128>,
@@ -166,7 +171,7 @@ pub async fn route_wispnet(
 		.await
 		.get(&server)
 		// a wrong token looks the same as a missing server
-		.filter(|x| !x.private || token == Some(x.token))
+		.filter(|x| !x.private || token.is_some_and(|t| constant_time_eq_u128(t, x.token)))
 		.map(|x| (x.mux.clone(), x.id.clone()))
 	else {
 		return Ok(ClientStream::NoResolvedAddrs);
