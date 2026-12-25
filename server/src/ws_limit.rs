@@ -9,13 +9,17 @@
 
 use std::{
 	fmt,
+	future::Future,
 	pin::Pin,
 	task::{Context, Poll},
 	time::{Duration, Instant},
 };
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::{
+	io::{AsyncRead, AsyncWrite},
+	time::{sleep, Sleep},
+};
 use tokio_websockets::{Message, WebSocketStream};
 use wisp_mux::{ws::Payload, WispError};
 
@@ -25,6 +29,9 @@ const PING_WINDOW: Duration = Duration::from_secs(1);
 /// Max pings accepted since the last completed flush, which bounds the queued pongs (~256 KiB).
 /// Well above what `MAX_PINGS_PER_WINDOW` allows between the server's 30 second pings.
 const MAX_UNFLUSHED_PINGS: u32 = 2048;
+/// How long a client gets to answer a WebSocket close. A failed login is only reported after the
+/// close, so without this a client could hide it by not answering.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub struct PingFlood;
@@ -84,6 +91,7 @@ pub struct LimitedWsTransport<S: AsyncRead + AsyncWrite + Unpin> {
 	ws: WebSocketStream<S>,
 	pings: PingLimiter,
 	flooded: bool,
+	close_timeout: Option<Pin<Box<Sleep>>>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> LimitedWsTransport<S> {
@@ -92,6 +100,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> LimitedWsTransport<S> {
 			ws,
 			pings: PingLimiter::default(),
 			flooded: false,
+			close_timeout: None,
 		}
 	}
 }
@@ -142,8 +151,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sink<Payload> for LimitedWsTransport<S> 
 		<Self as Sink<Message>>::poll_flush(self.as_mut(), cx).map_err(map_err)
 	}
 
-	fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-		self.ws.poll_close_unpin(cx).map_err(map_err)
+	fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+		<Self as Sink<Message>>::poll_close(self, cx).map_err(map_err)
 	}
 }
 
@@ -167,13 +176,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sink<Message> for LimitedWsTransport<S> 
 	}
 
 	fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-		self.ws.poll_close_unpin(cx)
+		if let Poll::Ready(res) = self.ws.poll_close_unpin(cx) {
+			return Poll::Ready(res);
+		}
+		self.close_timeout
+			.get_or_insert_with(|| Box::pin(sleep(CLOSE_TIMEOUT)))
+			.as_mut()
+			.poll(cx)
+			.map(Ok)
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn close_does_not_wait_for_a_silent_client() {
+		let (ours, _client) = tokio::io::duplex(1024);
+		let mut ws = LimitedWsTransport::new(tokio_websockets::ServerBuilder::new().serve(ours));
+		let close = <_ as SinkExt<Message>>::close(&mut ws);
+		let res = tokio::time::timeout(CLOSE_TIMEOUT * 3, close).await;
+		assert!(res.expect("close hung").is_ok());
+	}
 
 	#[test]
 	fn ping_limiter_allows_burst_then_trips() {

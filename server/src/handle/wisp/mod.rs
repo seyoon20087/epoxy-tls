@@ -22,7 +22,7 @@ use uuid::Uuid;
 use wisp_mux::{
 	packet::{CloseReason, ConnectPacket},
 	stream::MuxStream,
-	ServerMux,
+	LockedWebSocketWriteGuard, ServerMux,
 };
 use wispnet::route_wispnet;
 
@@ -50,6 +50,17 @@ pub fn new_limiters() -> (Limiter, Limiter) {
 			.build()
 	};
 	(build(CONFIG.wisp.read_limit), build(CONFIG.wisp.write_limit))
+}
+
+async fn send_ping(mut ws: LockedWebSocketWriteGuard<WispStreamWrite>) -> anyhow::Result<()> {
+	if let Either::Left(ws) = &mut *ws {
+		<WispWsStreamWrite as SinkExt<tokio_websockets::Message>>::send(
+			ws,
+			tokio_websockets::Message::ping(&[] as &[u8]),
+		)
+		.await?;
+	}
+	Ok(())
 }
 
 async fn copy_fast(
@@ -231,7 +242,7 @@ async fn forward_stream(
 				}
 			}
 		}
-		ClientStream::Wispnet(stream, mux_id) => {
+		ClientStream::Wispnet(stream, _guard, mux_id) => {
 			Box::pin(wispnet::handle_stream(
 				muxstream,
 				stream,
@@ -382,19 +393,10 @@ pub async fn handle_wisp(stream: WispResult, is_v2: bool, id: String) -> anyhow:
 	let ping_id = id.clone();
 	set.spawn(async move {
 		let mut interval = interval(Duration::from_secs(30));
-		let send_ping = || async {
-			let mut locked = ping_mux.lock_ws().await?;
-			if let Either::Left(ws) = &mut *locked {
-				<WispWsStreamWrite as SinkExt<tokio_websockets::Message>>::send(
-					ws,
-					tokio_websockets::Message::ping(&[] as &[u8]),
-				)
-				.await?;
+		while let Ok(ws) = ping_mux.lock_ws().await {
+			if send_ping(ws).await.is_err() {
+				break;
 			}
-			anyhow::Ok(())
-		};
-
-		while (send_ping)().await.is_ok() {
 			trace!("[{ping_id}] sent ping");
 			select! {
 				_ = interval.tick() => (),
@@ -409,7 +411,7 @@ pub async fn handle_wisp(stream: WispResult, is_v2: bool, id: String) -> anyhow:
 		// reap finished streams so long-lived clients don't grow memory forever
 		while set.try_join_next().is_some() {}
 
-		let Some(permits) = limits::try_acquire(client_limit.as_ref()) else {
+		let Some(permits) = limits::try_acquire(client_limit.as_ref(), connect.stream_type) else {
 			debug!("[{id}] stream limit reached, rejecting {:?}", redact_packet(&connect));
 			set.spawn(async move {
 				let _ = stream.close(CloseReason::ServerStreamThrottled).await;

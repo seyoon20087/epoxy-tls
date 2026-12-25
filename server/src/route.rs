@@ -1,4 +1,4 @@
-use std::{fmt::Display, future::Future, io::Cursor};
+use std::{fmt::Display, future::Future, io::Cursor, net::IpAddr};
 
 use anyhow::Context;
 use bytes::Bytes;
@@ -91,21 +91,20 @@ async fn send_stats() -> anyhow::Result<Response<Body>> {
 	}
 }
 
-fn get_header(headers: &HeaderMap, header: &str) -> Option<String> {
-	headers
-		.get(header)
-		.and_then(|x| x.to_str().ok())
-		.map(ToString::to_string)
+/// Rightmost entry of the last line of a real-IP header: proxies append, either to the line or as
+/// a new line, so anything before that can come from the client.
+fn ip_from_header(headers: &HeaderMap, header: &str) -> Option<IpAddr> {
+	let value = headers.get_all(header).iter().next_back()?.to_str().ok()?;
+	value.rsplit(',').next()?.trim().parse().ok()
 }
 
-/// Rightmost (proxy-appended) entry of a real-IP header, only if it is a valid IP
-/// literal and short. Anything else is dropped so the header can't be used to spoof
-/// or bloat the client id.
-fn ip_from_header(headers: &HeaderMap, header: &str) -> Option<String> {
-	get_header(headers, header)
-		.and_then(|v| v.rsplit(',').next().map(|x| x.trim().to_string()))
-		.filter(|v| v.len() <= 64)
-		.filter(|v| v.parse::<std::net::IpAddr>().is_ok())
+/// The client's address according to the reverse proxy: from `trusted` if set.
+fn real_ip(headers: &HeaderMap, trusted: Option<&str>) -> Option<IpAddr> {
+	match trusted {
+		Some(header) => ip_from_header(headers, header),
+		None => ip_from_header(headers, "x-real-ip")
+			.or_else(|| ip_from_header(headers, "x-forwarded-for")),
+	}
 }
 
 enum HttpUpgradeResult {
@@ -125,7 +124,7 @@ async fn ws_upgrade<F, R>(
 	callback: F,
 ) -> anyhow::Result<Response<Body>>
 where
-	F: FnOnce(OnUpgrade, HttpUpgradeResult, Option<String>) -> R + Send + 'static,
+	F: FnOnce(OnUpgrade, HttpUpgradeResult, Option<IpAddr>) -> R + Send + 'static,
 	R: Future<Output = anyhow::Result<()>> + Send,
 {
 	let is_upgrade = is_upgrade_request(&req);
@@ -164,8 +163,7 @@ where
 
 	let headers = req.headers();
 	let ip_header = if CONFIG.server.use_real_ip_headers {
-		ip_from_header(headers, "x-real-ip")
-			.or_else(|| ip_from_header(headers, "x-forwarded-for"))
+		real_ip(headers, CONFIG.server.real_ip_header.as_deref())
 	} else {
 		None
 	};
@@ -192,7 +190,7 @@ where
 			)
 			.await
 			{
-				error!("error while serving client: {:?}", err);
+				debug!("error while serving client: {:?}", err);
 			}
 		});
 		if let Some(protocol) = ws_protocol {
@@ -214,7 +212,7 @@ where
 			)
 			.await
 			{
-				error!("error while serving client: {:?}", err);
+				debug!("error while serving client: {:?}", err);
 			}
 		});
 	} else {
@@ -237,7 +235,7 @@ pub async fn route_stats(stream: ServerStream) -> anyhow::Result<()> {
 pub async fn route(
 	stream: ServerStream,
 	stats_endpoint: Option<String>,
-	callback: impl FnOnce(ServerRouteResult, Option<String>) + Clone + Send + 'static,
+	callback: impl FnOnce(ServerRouteResult, Option<IpAddr>) + Clone + Send + 'static,
 ) -> anyhow::Result<()> {
 	match CONFIG.server.transport {
 		SocketTransport::WebSocket => {
@@ -334,4 +332,25 @@ pub async fn route(
 		}
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn real_ip_ignores_what_the_client_sent() {
+		let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+		let mut headers = HeaderMap::new();
+		headers.append("x-forwarded-for", "1.1.1.1".parse().unwrap());
+		headers.append("x-forwarded-for", "2.2.2.2, 3.3.3.3".parse().unwrap());
+		assert_eq!(real_ip(&headers, None), ip("3.3.3.3"));
+
+		headers.append("x-real-ip", "4.4.4.4".parse().unwrap());
+		assert_eq!(real_ip(&headers, None), ip("4.4.4.4"));
+		assert_eq!(real_ip(&headers, Some("X-Forwarded-For")), ip("3.3.3.3"));
+
+		headers.append("x-forwarded-for", "junk".parse().unwrap());
+		assert_eq!(real_ip(&headers, Some("x-forwarded-for")), None);
+	}
 }

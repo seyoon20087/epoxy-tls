@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::Context;
+use nix::sys::socket::{setsockopt, sockopt};
 use rustls_pemfile::{certs, private_key};
 use tokio::{
 	fs::{remove_file, try_exists, File},
@@ -425,6 +426,11 @@ impl ServerListener {
 				.set_nodelay(true)
 				.context("failed to set tcp nodelay")?;
 		}
+		// a client that vanished without closing would otherwise keep its slot while idle
+		setsockopt(&stream, sockopt::KeepAlive, &true).context("failed to set tcp keepalive")?;
+		#[cfg(target_os = "linux")]
+		setsockopt(&stream, sockopt::TcpKeepIdle, &60)
+			.context("failed to set tcp keepalive idle time")?;
 		Ok((stream, addr.to_string()))
 	}
 

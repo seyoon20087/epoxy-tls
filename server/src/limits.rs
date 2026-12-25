@@ -9,6 +9,7 @@ use std::{
 
 use lazy_static::lazy_static;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use wisp_mux::packet::StreamType;
 
 use crate::CONFIG;
 
@@ -29,8 +30,11 @@ lazy_static! {
 /// Open connections per source address, for `server.max_connections_per_ip`.
 static PER_IP: Mutex<Option<HashMap<IpAddr, usize>>> = Mutex::new(None);
 
+/// Messages `wisp_mux` queues for a UDP stream, whatever `wisp.buffer_size` is.
+const UDP_QUEUE: u32 = 256;
+
 /// One connection's slot in [`PER_IP`]; frees it when dropped.
-struct IpPermit(IpAddr);
+pub struct IpPermit(IpAddr);
 
 impl IpPermit {
 	/// `None` if `ip` already has `max` connections open.
@@ -72,13 +76,20 @@ pub struct ConnectionSlots {
 /// Held for a client connection's lifetime. Shared because the route callback is `Clone`.
 pub type ConnectionPermit = Arc<ConnectionSlots>;
 
-/// Take a slot from `server.max_connections_per_ip` (when the peer has an IP address) and from
+/// Take a slot from `server.max_connections_per_ip`, when that is set and the address is known.
+/// `None` if it is full.
+#[expect(clippy::option_option)]
+pub fn try_acquire_ip(ip: Option<IpAddr>) -> Option<Option<IpPermit>> {
+	match (ip, CONFIG.server.max_connections_per_ip) {
+		(None, _) | (_, 0) => Some(None),
+		(Some(ip), max) => IpPermit::try_new(ip, max).map(Some),
+	}
+}
+
+/// Take a slot from `server.max_connections_per_ip` (see [`try_acquire_ip`]) and from
 /// `server.max_connections`. `None` if either is full.
 pub fn try_acquire_connection(ip: Option<IpAddr>) -> Option<ConnectionPermit> {
-	let ip = match (ip, CONFIG.server.max_connections_per_ip) {
-		(None, _) | (_, 0) => None,
-		(Some(ip), max) => Some(IpPermit::try_new(ip, max)?),
-	};
+	let ip = try_acquire_ip(ip)?;
 	let global = match &*INBOUND {
 		Some(x) => Some(x.clone().try_acquire_owned().ok()?),
 		None => None,
@@ -103,14 +114,31 @@ pub struct StreamPermits {
 	_global: Option<OwnedSemaphorePermit>,
 }
 
-/// Take a slot from the client's limit (if any) and the global limit. `None` if either is full.
-pub fn try_acquire(client: Option<&Arc<Semaphore>>) -> Option<StreamPermits> {
+/// Slots a stream takes: enough that slots * `buffer_size` covers its queue, so the memory bound
+/// in the `wisp.buffer_size` docs holds for UDP too. At most `limit`, so one stream always fits.
+// shortcut: the queue on a wispnet peer's side isn't counted, count it if wispnet gets busy
+fn stream_slots(ty: StreamType, buffer_size: u32, limit: usize) -> u32 {
+	if ty == StreamType::Udp {
+		UDP_QUEUE
+			.div_ceil(buffer_size.max(1))
+			.min(limit.try_into().unwrap_or(u32::MAX))
+	} else {
+		1
+	}
+}
+
+/// Take slots from the client's limit (if any) and the global limit. `None` if either is full.
+pub fn try_acquire(client: Option<&Arc<Semaphore>>, ty: StreamType) -> Option<StreamPermits> {
+	let take = |semaphore: &Arc<Semaphore>, limit| {
+		let slots = stream_slots(ty, CONFIG.wisp.buffer_size, limit);
+		semaphore.clone().try_acquire_many_owned(slots).ok()
+	};
 	let client = match client {
-		Some(x) => Some(x.clone().try_acquire_owned().ok()?),
+		Some(x) => Some(take(x, CONFIG.stream.max_streams_per_client)?),
 		None => None,
 	};
 	let global = match &*OUTBOUND {
-		Some(x) => Some(x.clone().try_acquire_owned().ok()?),
+		Some(x) => Some(take(x, CONFIG.stream.max_outbound_connections)?),
 		None => None,
 	};
 	Some(StreamPermits {
@@ -122,6 +150,16 @@ pub fn try_acquire(client: Option<&Arc<Semaphore>>) -> Option<StreamPermits> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn udp_slots_cover_the_queue() {
+		assert_eq!(stream_slots(StreamType::Tcp, 128, 256), 1);
+		assert_eq!(stream_slots(StreamType::Udp, 128, 256), 2);
+		assert_eq!(stream_slots(StreamType::Udp, 100, 256), 3);
+		assert_eq!(stream_slots(StreamType::Udp, 1024, 256), 1);
+		// one stream always fits
+		assert_eq!(stream_slots(StreamType::Udp, 0, 8), 8);
+	}
 
 	#[test]
 	fn per_ip_limit_counts_and_frees() {

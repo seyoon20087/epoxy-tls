@@ -26,7 +26,7 @@ use tokio::{
 	sync::{oneshot, Mutex},
 };
 use uuid::Uuid;
-use wisp_mux::packet::ConnectPacket;
+use wisp_mux::{packet::ConnectPacket, WispError};
 
 pub mod config;
 #[doc(hidden)]
@@ -63,11 +63,24 @@ pub enum Resolver {
 }
 
 impl Resolver {
-	pub async fn resolve(&self, host: String) -> anyhow::Result<Box<dyn Iterator<Item = IpAddr>>> {
+	/// The name that was queried (`host`, maybe completed with a search domain) and its addresses.
+	pub async fn resolve(
+		&self,
+		host: String,
+	) -> anyhow::Result<(Option<String>, Box<dyn Iterator<Item = IpAddr>>)> {
 		match self {
-			Self::Hickory(resolver) => Ok(Box::new(resolver.lookup_ip(host).await?.into_iter())),
-			Self::System => Ok(Box::new(
-				tokio::net::lookup_host(host + ":0").await?.map(|x| x.ip()),
+			Self::Hickory(resolver) => {
+				let lookup = resolver.lookup_ip(host).await?;
+				// not `query()`, which panics if there is none
+				let query = lookup.as_lookup().message().queries.first();
+				let name = query.map(|x| x.name().to_string());
+				Ok((name, Box::new(lookup.into_iter())))
+			}
+			// shortcut: getaddrinfo doesn't say which search domain matched, so host rules can't see
+			// it here. Only used without a readable resolv.conf; set stream.dns_servers to avoid it
+			Self::System => Ok((
+				None,
+				Box::new(tokio::net::lookup_host(host + ":0").await?.map(|x| x.ip())),
 			)),
 		}
 	}
@@ -209,10 +222,17 @@ async fn async_init() {
 	if CONFIG.wisp.has_wispnet() && CONFIG.wisp.auth_extension.is_some() {
 		warn!("wispnet server registration (?net) is disabled because a Wisp auth extension is configured (wispnet peers cannot authenticate)");
 	}
-	if binds_beyond_loopback(&CONFIG.server.bind)
-		&& (CONFIG.stream.allow_loopback || CONFIG.stream.allow_non_global)
-	{
+	let allows_internal = CONFIG.stream.allow_loopback || CONFIG.stream.allow_non_global;
+	let bind_type = CONFIG.server.bind.0;
+	if allows_internal && binds_beyond_loopback(&CONFIG.server.bind) {
 		warn!("the server is reachable from other machines and clients may connect to its loopback and private network addresses (local services, cloud metadata, internal hosts); set stream.allow_loopback = false and stream.allow_non_global = false unless that is intended");
+	} else if allows_internal && !matches!(bind_type, config::SocketType::File) {
+		warn!("clients may connect to this machine's loopback and private network addresses, including clients that come in through a reverse proxy; set stream.allow_loopback = false and stream.allow_non_global = false unless that is intended");
+		if matches!(bind_type, config::SocketType::Tcp | config::SocketType::TlsTcp)
+			&& CONFIG.server.allowed_origins.is_empty()
+		{
+			warn!("any website opened in a browser on this machine can use this server to reach those addresses; set server.allowed_origins to the sites that should be able to");
+		}
 	}
 	// each client connection and each upstream stream holds a descriptor
 	let wanted = CONFIG.server.max_connections + CONFIG.stream.max_outbound_connections;
@@ -371,7 +391,7 @@ async fn listen_stats(bind_addr: BindAddr) -> Result<()> {
 					let _permit = permit;
 					let res = async { Box::pin(route_stats(stream.finish().await?)).await }.await;
 					if let Err(e) = res {
-						error!("error while routing stats client: {:?}", e);
+						debug!("error while routing stats client: {:?}", e);
 					}
 				});
 			}
@@ -399,7 +419,9 @@ async fn listen_wisp() -> Result<()> {
 		let stats_endpoint = stats_endpoint.clone();
 		match listener.accept().await {
 			Ok((stream, client_id, ip)) => {
-				let Some(permit) = limits::try_acquire_connection(ip) else {
+				// with real IP headers, `ip` is probably the proxy's: counted once they are read
+				let socket_ip = ip.filter(|_| !CONFIG.server.use_real_ip_headers);
+				let Some(permit) = limits::try_acquire_connection(socket_ip) else {
 					debug!("dropping client {client_id:?}: connection limit reached");
 					continue;
 				};
@@ -411,6 +433,7 @@ async fn listen_wisp() -> Result<()> {
 							return;
 						}
 					};
+					let route_id = client_id.clone();
 					let res = Box::pin(route::route(
 						stream,
 						stats_endpoint,
@@ -421,14 +444,20 @@ async fn listen_wisp() -> Result<()> {
 								client_id
 							};
 
+							let header_ip = maybe_ip.or(ip).filter(|_| CONFIG.server.use_real_ip_headers);
+							let Some(ip_permit) = limits::try_acquire_ip(header_ip) else {
+								debug!("dropping client {client_id:?}: connection limit reached");
+								return;
+							};
+
 							trace!("routed {:?}: {}", client_id, stream);
-							handle_stream(stream, client_id, permit);
+							handle_stream(stream, client_id, (permit, ip_permit));
 						},
 					))
 					.await;
 
 					if let Err(e) = res {
-						error!("error while routing client: {:?}", e);
+						debug!("error while routing client {:?}: {:?}", route_id, e);
 					}
 				});
 			}
@@ -447,8 +476,16 @@ async fn accept_error_backoff() {
 	tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 }
 
+/// How long a client that failed to authenticate keeps its connection slot.
 #[doc(hidden)]
-fn handle_stream(stream: ServerRouteResult, id: String, permit: limits::ConnectionPermit) {
+const AUTH_FAILURE_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[doc(hidden)]
+fn handle_stream(
+	stream: ServerRouteResult,
+	id: String,
+	permit: (limits::ConnectionPermit, Option<limits::IpPermit>),
+) {
 	tokio::spawn(async move {
 		let _permit = permit;
 		CLIENTS.lock().await.insert(
@@ -468,7 +505,16 @@ fn handle_stream(stream: ServerRouteResult, id: String, permit: limits::Connecti
 			}
 		};
 		if let Err(e) = res {
-			error!("error while handling client: {:?}", e);
+			if matches!(
+				e.downcast_ref(),
+				Some(WispError::PasswordExtensionCredsInvalid | WispError::CertAuthExtensionSigInvalid)
+			) {
+				warn!("client {id:?} failed to authenticate");
+				// keeps the connection's slot, which limits how fast credentials can be guessed
+				tokio::time::sleep(AUTH_FAILURE_DELAY).await;
+			} else {
+				debug!("error while handling client {id:?}: {e:?}");
+			}
 		}
 		CLIENTS.lock().await.remove(&id)
 	});

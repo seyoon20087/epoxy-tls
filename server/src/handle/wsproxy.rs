@@ -62,7 +62,7 @@ pub async fn handle_wsproxy(
 	let requested_stream = connect.clone();
 
 	// one stream per connection, so only the global limit matters here
-	let Some(_permits) = crate::limits::try_acquire(None) else {
+	let Some(_permits) = crate::limits::try_acquire(None, connect.stream_type) else {
 		let _ = ws.close(CloseCode::SERVICE_OVERLOAD, "server busy").await;
 		return Ok(());
 	};
@@ -233,7 +233,7 @@ pub async fn handle_wsproxy(
 				.close(CloseCode::POLICY_VIOLATION, "twisp is not supported")
 				.await;
 		}
-		ClientStream::Wispnet(mut stream, mux_id) => {
+		ClientStream::Wispnet(mut stream, _guard, mux_id) => {
 			if let Some(client) = CLIENTS.lock().await.get(&mux_id) {
 				client
 					.0

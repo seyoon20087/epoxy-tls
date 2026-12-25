@@ -10,14 +10,18 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use lazy_static::lazy_static;
 use log::debug;
-use tokio::{select, sync::Mutex, time::timeout};
+use tokio::{
+	select,
+	sync::{Mutex, Semaphore},
+	time::{interval, timeout},
+};
 use uuid::Uuid;
 use wisp_mux::{
 	extensions::{
 		AnyProtocolExtension, ProtocolExtension, ProtocolExtensionBuilder, ProtocolExtensionListExt,
 	},
 	packet::{CloseReason, ConnectPacket},
-	stream::{MuxStream, MuxStreamRead, MuxStreamWrite},
+	stream::{MuxStream, MuxStreamCloser, MuxStreamRead, MuxStreamWrite},
 	ws::{TransportRead, TransportWrite},
 	ClientMux, Role, WispError, WispV2Handshake,
 };
@@ -34,6 +38,8 @@ struct WispnetClient {
 	private: bool,
 	/// Needed to open a stream to this server when it is private.
 	token: u128,
+	/// Bounds the connects queued in `mux` while the peer isn't reading.
+	pending: Arc<Semaphore>,
 }
 
 lazy_static! {
@@ -152,6 +158,25 @@ impl ProtocolExtension for WispnetServerProtocolExtension {
 
 /// How long a wispnet peer gets to accept a new stream.
 const WISPNET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Max connects one wispnet peer may have waiting to be sent to it.
+const MAX_PENDING_CONNECTS: usize = 16;
+/// How often a wispnet peer is pinged, and how long it gets to read each ping.
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Closes a stream on the wispnet peer's mux when dropped. Dropping a `MuxStream` doesn't, which
+/// would leave the stream and everything the peer queued on it in memory until the peer leaves.
+pub struct PeerStreamGuard(Option<MuxStreamCloser<WispStreamWrite>>);
+
+impl Drop for PeerStreamGuard {
+	fn drop(&mut self) {
+		if let Some(closer) = self.0.take() {
+			tokio::spawn(async move {
+				// fails if the peer already closed it
+				let _ = closer.close(CloseReason::Voluntary).await;
+			});
+		}
+	}
+}
 
 /// Compare two u128 tokens without short-circuiting, so timing doesn't leak a prefix.
 fn constant_time_eq_u128(a: u128, b: u128) -> bool {
@@ -166,25 +191,35 @@ pub async fn route_wispnet(
 	// Copy what we need out and release the global lock *before* talking to the peer. A peer
 	// that stops reading would otherwise leave `new_stream` pending with the lock held, freezing
 	// wispnet routing, registration and cleanup for everyone.
-	let Some((mux, id)) = WISPNET_SERVERS
+	let Some((mux, id, pending)) = WISPNET_SERVERS
 		.lock()
 		.await
 		.get(&server)
 		// a wrong token looks the same as a missing server
 		.filter(|x| !x.private || token.is_some_and(|t| constant_time_eq_u128(t, x.token)))
-		.map(|x| (x.mux.clone(), x.id.clone()))
+		.map(|x| (x.mux.clone(), x.id.clone(), x.pending.clone()))
 	else {
 		return Ok(ClientStream::NoResolvedAddrs);
 	};
 
-	let stream = timeout(
-		WISPNET_CONNECT_TIMEOUT,
-		mux.new_stream(packet.stream_type, packet.host, packet.port),
-	)
-	.await
-	.context("wispnet server timed out")?
-	.context("failed to connect to wispnet server")?;
-	Ok(ClientStream::Wispnet(stream, id))
+	let permit = pending
+		.try_acquire_owned()
+		.context("wispnet server has too many pending connects")?;
+	// its own task: a cancelled `new_stream` stays queued in the mux and then opens a stream nobody
+	// closes. This way the permit covers it and the guard closes it.
+	let connect = tokio::spawn(async move {
+		let _permit = permit;
+		let stream = mux
+			.new_stream(packet.stream_type, packet.host, packet.port)
+			.await?;
+		let guard = PeerStreamGuard(Some(stream.get_close_handle()));
+		Ok::<_, WispError>((stream, guard))
+	});
+	let (stream, guard) = timeout(WISPNET_CONNECT_TIMEOUT, connect)
+		.await
+		.context("wispnet server timed out")??
+		.context("failed to connect to wispnet server")?;
+	Ok(ClientStream::Wispnet(stream, guard, id))
 }
 
 async fn copy_wisp(
@@ -256,6 +291,19 @@ impl Drop for StreamStatsGuard {
 	}
 }
 
+/// Ping a wispnet peer until it stops reading or disconnects. The multiplexor can't notice the
+/// former itself: it is stuck in the same write.
+async fn ping_until_stuck(mux: &ClientMux<WispStreamWrite>) {
+	let mut interval = interval(PING_INTERVAL);
+	loop {
+		interval.tick().await;
+		let ping = async { super::send_ping(mux.lock_ws().await?).await };
+		if !matches!(timeout(PING_INTERVAL, ping).await, Ok(Ok(()))) {
+			break;
+		}
+	}
+}
+
 async fn new_wispnet_id() -> u32 {
 	let servers = WISPNET_SERVERS.lock().await;
 	loop {
@@ -294,6 +342,7 @@ pub async fn handle_wispnet(stream: WispResult, id: String) -> Result<()> {
 		.context("failed to find wispnet extension")?
 		.1;
 
+	let mux = Arc::new(mux);
 	let mut servers = WISPNET_SERVERS.lock().await;
 	if servers.contains_key(&net_id) {
 		// another peer registered the same random id during our handshake
@@ -304,17 +353,21 @@ pub async fn handle_wispnet(stream: WispResult, id: String) -> Result<()> {
 	servers.insert(
 		net_id,
 		WispnetClient {
-			mux: Arc::new(mux),
+			mux: mux.clone(),
 			id: id.clone(),
 			private: is_private,
 			token,
+			pending: Arc::new(Semaphore::new(MAX_PENDING_CONNECTS)),
 		},
 	);
 	drop(servers);
 
 	// probably the only time someone would do this
-	let ret = fut.await;
-	debug!("wispnet client id {:?} multiplexor result {:?}", id, ret);
+	select! {
+		ret = fut => debug!("wispnet client id {:?} multiplexor result {:?}", id, ret),
+		// dropping the multiplexor frees what is queued in it
+		() = ping_until_stuck(&mux) => debug!("wispnet client id {:?} stopped reading", id),
+	}
 
 	WISPNET_SERVERS.lock().await.remove(&net_id);
 
@@ -324,7 +377,41 @@ pub async fn handle_wispnet(stream: WispResult, id: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::{
+		listener::{ServerStream, ServerStreamExt},
+		util_map_err::MapErr,
+	};
+	use futures_util::future::Either;
+	use tokio::net::UnixStream;
+	use tokio_util::codec::{Framed, FramedRead, FramedWrite, LengthDelimitedCodec};
 	use wisp_mux::packet::StreamType;
+
+	#[tokio::test]
+	async fn peer_guard_closes_the_stream_on_drop() {
+		let codec = || LengthDelimitedCodec::builder().little_endian().new_codec();
+		let (ours, peer) = UnixStream::pair().unwrap();
+		let mut peer = Framed::new(peer, codec());
+		// CONTINUE on stream 0: a v1 server's handshake
+		peer.send(Bytes::from_static(&[3, 0, 0, 0, 0, 128, 0, 0, 0]))
+			.await
+			.unwrap();
+
+		let (read, write) = ServerStream::Three(ours).split();
+		let read = MapErr(FramedRead::new(read, codec()));
+		let write: WispStreamWrite = Either::Right(MapErr(FramedWrite::new(write, codec())));
+		let (mux, fut) = ClientMux::new(read, write, None)
+			.await
+			.unwrap()
+			.with_no_required_extensions();
+		tokio::spawn(fut);
+
+		let stream = mux.new_stream(StreamType::Tcp, "x".into(), 1).await.unwrap();
+		let guard = PeerStreamGuard(Some(stream.get_close_handle()));
+		assert_eq!(peer.next().await.unwrap().unwrap()[0], 1, "CONNECT");
+		drop((stream, guard));
+		let close = timeout(Duration::from_secs(5), peer.next()).await;
+		assert_eq!(close.unwrap().unwrap().unwrap()[0], 4, "CLOSE");
+	}
 
 	#[tokio::test]
 	async fn stats_guard_removes_entry_on_drop() {

@@ -1,6 +1,7 @@
 use std::{
 	net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 	str::FromStr,
+	time::Duration,
 };
 
 use anyhow::Context;
@@ -12,7 +13,10 @@ use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use log::debug;
 use regex::RegexSet;
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::{
+	net::{TcpStream, UdpSocket},
+	time::timeout,
+};
 use tokio_websockets::{CloseCode, Message, Payload, WebSocketStream};
 use wisp_mux::{
 	packet::{ConnectPacket, StreamType},
@@ -20,11 +24,16 @@ use wisp_mux::{
 };
 
 use crate::{
+	handle::wisp::wispnet::PeerStreamGuard,
 	proxy::{ProxyConfig, PROXY},
 	route::WispStreamWrite,
 	ws_limit::{PingFlood, PingLimiter},
 	CONFIG, RESOLVER,
 };
+
+/// How long an upstream gets to accept a TCP connection. The OS default is minutes, during which
+/// the stream holds its slots.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn match_addr(str: &str, allowed: &RegexSet, blocked: &RegexSet) -> bool {
 	blocked.is_match(str) && !allowed.is_match(str)
@@ -83,14 +92,15 @@ pub enum ClientStream {
 	Udp(UdpSocket),
 	#[cfg(feature = "twisp")]
 	Pty(tokio::process::Child, pty_process::Pty),
-	Wispnet(MuxStream<WispStreamWrite>, String),
+	Wispnet(MuxStream<WispStreamWrite>, PeerStreamGuard, String),
 
 	NoResolvedAddrs,
 	Blocked,
 	Invalid,
 }
 
-// taken from rust 1.82.0
+// taken from rust 1.82.0, plus multicast (which reaches the local network), deprecated site-local
+// IPv6 and the Azure host
 fn ipv4_is_global(addr: Ipv4Addr) -> bool {
 	!(addr.octets()[0] == 0 // "This network"
             || addr.is_private()
@@ -106,7 +116,10 @@ fn ipv4_is_global(addr: Ipv4Addr) -> bool {
             || addr.is_documentation()
             || (addr.octets()[0] == 198 && (addr.octets()[1] & 0xfe) == 18) // || addr.is_benchmarking()
             || (addr.octets()[0] & 240 == 240) // || addr.is_reserved()
-            || addr.is_broadcast())
+            || addr.is_broadcast()
+            || addr.is_multicast()
+            // Azure's per-host metadata and agent endpoint, a public address
+            || addr.octets() == [168, 63, 129, 16])
 }
 fn ipv6_is_global(addr: Ipv6Addr) -> bool {
 	!(
@@ -139,6 +152,8 @@ fn ipv6_is_global(addr: Ipv6Addr) -> bool {
             || ((addr.segments()[0] == 0x2001) && (addr.segments()[1] == 0xdb8)) // || addr.is_documentation()
             || (addr.segments()[0] & 0xfe00) == 0xfc00 // addr.is_unique_local()
             || (addr.segments()[0] & 0xffc0) == 0xfe80 // addr.is_unicast_link_local()
+            || (addr.segments()[0] & 0xffc0) == 0xfec0 // deprecated site-local
+            || addr.is_multicast()
 	)
 }
 
@@ -149,6 +164,28 @@ fn ipv6_is_global(addr: Ipv6Addr) -> bool {
 /// forms like `::ffff:127.0.0.1` are caught too.
 fn is_local_host(addr: IpAddr) -> bool {
 	addr.is_loopback() || addr.is_unspecified()
+}
+
+/// Whether `addr` is assigned to one of this machine's network interfaces. Connecting to one is
+/// local traffic, which firewalls for outside traffic usually don't see. Read every time because
+/// addresses change. If they can't be read, every address counts as our own.
+fn is_own_addr(addr: IpAddr) -> bool {
+	let Ok(mut interfaces) = nix::ifaddrs::getifaddrs() else {
+		return true;
+	};
+	interfaces.any(|x| {
+		x.address.is_some_and(|x| match addr {
+			IpAddr::V4(addr) => x.as_sockaddr_in().is_some_and(|x| x.ip() == addr),
+			IpAddr::V6(addr) => x.as_sockaddr_in6().is_some_and(|x| x.ip() == addr),
+		})
+	})
+}
+
+/// Whether `queried` is `host` completed with a DNS search domain. Both must be normalized.
+fn is_search_expansion(queried: &str, host: &str) -> bool {
+	queried
+		.strip_prefix(host)
+		.is_some_and(|x| x.starts_with('.'))
 }
 
 /// Whether `host` is an IP address in any form a resolver might accept: plain, bracketed IPv6
@@ -258,6 +295,11 @@ pub enum ResolvedPacket {
 impl ClientStream {
 	pub async fn resolve(packet: ConnectPacket) -> anyhow::Result<ResolvedPacket> {
 		if CONFIG.wisp.has_wispnet() && packet.host.ends_with(".wisp") {
+			// anything after the first `.wisp` is ignored, so the host could be padded up to the
+			// message size, and it is kept in memory
+			if packet.host.len() > 255 {
+				return Ok(ResolvedPacket::Invalid);
+			}
 			debug!("routing {:?} through wispnet", redact_packet(&packet));
 			let (server_id, token) =
 				parse_wispnet_host(&packet.host).context("invalid wispnet host")?;
@@ -329,10 +371,22 @@ impl ClientStream {
 			return Ok(ResolvedPacket::Valid(packet));
 		}
 
-		let packet = RESOLVER
-			.resolve(packet.host)
+		let (queried, addrs) = RESOLVER
+			.resolve(packet.host.clone())
 			.await
-			.context("failed to resolve hostname")?
+			.context("failed to resolve hostname")?;
+
+		// `secret` can resolve as `secret.corp.internal`, which may be what the rules name
+		if let Some(queried) = queried.map(|x| normalize_host(&x)) {
+			if !name_allowed
+				&& is_search_expansion(&queried, &packet.host)
+				&& rules_block(&queried, packet.stream_type)
+			{
+				return Ok(ResolvedPacket::Blocked);
+			}
+		}
+
+		let packet = addrs
 			.filter(|x| CONFIG.server.resolve_ipv6 || x.is_ipv4())
 			.map(|addr| {
 				// connect to `::ffff:a.b.c.d` as plain IPv4
@@ -350,6 +404,18 @@ impl ClientStream {
 				}
 
 				if is_local_host(checked) && !CONFIG.stream.allow_loopback {
+					return ResolvedPacket::Blocked;
+				}
+
+				// an allow rule can exempt a service on this machine that is meant to be public
+				if !CONFIG.stream.allow_loopback && !name_allowed && is_own_addr(checked) {
+					return ResolvedPacket::Blocked;
+				}
+
+				// stats are unauthenticated, and often bound to loopback to keep clients out
+				if CONFIG.server.stats_port() == Some(packet.port)
+					&& (is_local_host(checked) || is_own_addr(checked))
+				{
 					return ResolvedPacket::Blocked;
 				}
 
@@ -384,9 +450,14 @@ impl ClientStream {
 				} else {
 					let ipaddr = IpAddr::from_str(&packet.host)
 						.context("failed to parse hostname as ipaddr")?;
-					TcpStream::connect(SocketAddr::new(ipaddr, packet.port))
-						.await
-						.with_context(|| format!("failed to connect to host {}", packet.host))?
+					timeout(
+						CONNECT_TIMEOUT,
+						TcpStream::connect(SocketAddr::new(ipaddr, packet.port)),
+					)
+					.await
+					.context("timed out")
+					.and_then(|x| x.map_err(Into::into))
+					.with_context(|| format!("failed to connect to host {}", packet.host))?
 				};
 
 				if CONFIG.stream.tcp_nodelay {
@@ -526,6 +597,29 @@ mod tests {
 		// mapped addresses get the IPv4 rules once canonicalized
 		assert!(!is_global(canon("::ffff:192.168.1.1")));
 		assert!(is_global(canon("::ffff:1.1.1.1")));
+	}
+
+	#[test]
+	fn multicast_site_local_and_azure_host_are_not_global() {
+		for s in ["224.0.0.251", "239.255.255.250", "ff02::fb", "fec0::1", "168.63.129.16"] {
+			assert!(!is_global(canon(s)), "{s}");
+		}
+		assert!(is_global(canon("168.63.129.17")));
+	}
+
+	#[test]
+	fn own_addresses() {
+		assert!(is_own_addr(canon("127.0.0.1")));
+		// TEST-NET-1, never assigned
+		assert!(!is_own_addr(canon("192.0.2.1")));
+	}
+
+	#[test]
+	fn search_expansion() {
+		assert!(is_search_expansion("secret.corp.internal", "secret"));
+		assert!(!is_search_expansion("secret", "secret"));
+		assert!(!is_search_expansion("secrets.corp.internal", "secret"));
+		assert!(!is_search_expansion("", "::1"));
 	}
 
 	#[test]

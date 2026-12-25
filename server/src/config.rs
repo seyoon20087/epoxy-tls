@@ -128,8 +128,14 @@ pub struct ServerConfig {
 	/// file paths, host rules) out of stats; only a client count and memory use are shown.
 	pub stats_hide_clients: bool,
 
-	/// Whether or not to search for the x-real-ip or x-forwarded-for headers.
+	/// Whether or not to search for the x-real-ip or x-forwarded-for headers. Only enable this
+	/// behind a reverse proxy that sets them.
 	pub use_real_ip_headers: bool,
+	/// The only header to trust with `use_real_ip_headers`. Set it to the one your reverse proxy
+	/// sets: by default x-real-ip wins over x-forwarded-for, so if the proxy only sets the latter,
+	/// clients can send their own x-real-ip.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub real_ip_header: Option<String>,
 	/// String sent to a request that is not a websocket upgrade request.
 	pub non_ws_response: String,
 	/// If non-empty, browser WebSocket upgrades whose `Origin` header is not in this list are
@@ -147,8 +153,9 @@ pub struct ServerConfig {
 	pub max_connections: usize,
 	/// Max client connections open at once from one IP address (one /64 for IPv6); 0 =
 	/// unlimited. Stops a single host from taking every `max_connections` slot. The address is
-	/// the socket peer, so leave this at 0 behind a reverse proxy (every client would share the
-	/// proxy's address) and limit per IP there instead. Unix socket clients are not limited.
+	/// the socket peer, or the header's with `use_real_ip_headers`. Leave this at 0 behind a
+	/// reverse proxy without `use_real_ip_headers`: every client would share the proxy's address.
+	/// Unix socket clients are only limited with `use_real_ip_headers`.
 	pub max_connections_per_ip: usize,
 
 	/// Server log level.
@@ -293,9 +300,12 @@ pub struct StreamConfig {
 
 	/// Whether or not to allow connections to IP addresses.
 	pub allow_direct_ip: bool,
-	/// Whether or not to allow connections to loopback IP addresses.
+	/// Whether or not to allow connections to loopback IP addresses and to this machine's own
+	/// addresses. For the latter, a host named by an allow rule is exempt, e.g. a public website
+	/// on the same machine. A separate stats port is never reachable.
 	pub allow_loopback: bool,
-	/// Whether or not to allow connections to multicast IP addresses.
+	/// Whether or not to allow connections to multicast IP addresses. Also needs
+	/// `allow_non_global`.
 	pub allow_multicast: bool,
 
 	/// Whether or not to allow connections to globally-routable IP addresses.
@@ -330,7 +340,9 @@ pub struct StreamConfig {
 
 	/// Max streams one client connection may have open at once (0 = unlimited). Streams over
 	/// the limit are closed with `ServerStreamThrottled`. Each stream can hold up to
-	/// `wisp.buffer_size * server.max_message_size` bytes queued (see `wisp.buffer_size`).
+	/// `wisp.buffer_size * server.max_message_size` bytes queued (see `wisp.buffer_size`). UDP
+	/// streams queue 256 messages, so each counts as `256 / wisp.buffer_size` streams (rounded up)
+	/// here and in `max_outbound_connections`.
 	pub max_streams_per_client: usize,
 	/// Max upstream streams/connections across all clients (0 = unlimited). Set this below the
 	/// process file descriptor limit so clients can't exhaust it.
@@ -364,6 +376,16 @@ struct ConfigCache {
 	pub blocked_udp_hosts: RegexSet,
 }
 
+/// Panics on anything but `[low, high]`: a reversed or longer list would silently block less than
+/// it says.
+#[doc(hidden)]
+fn port_range(range: &Vec<u16>) -> RangeInclusive<u16> {
+	match range[..] {
+		[low, high] if low <= high => low..=high,
+		_ => panic!("invalid port range {range:?} in allow_ports or block_ports: must be [low, high]"),
+	}
+}
+
 lazy_static! {
 	#[doc(hidden)]
 	static ref CONFIG_CACHE: ConfigCache = {
@@ -372,13 +394,13 @@ lazy_static! {
 				.stream
 				.allow_ports
 				.iter()
-				.map(|x| x[0]..=x[1])
+				.map(port_range)
 				.collect(),
 			blocked_ports: CONFIG
 				.stream
 				.block_ports
 				.iter()
-				.map(|x| x[0]..=x[1])
+				.map(port_range)
 				.collect(),
 
 			allowed_hosts: RegexSet::new(&CONFIG.stream.allow_hosts).unwrap(),
@@ -397,6 +419,9 @@ lazy_static! {
 pub async fn validate_config_cache() {
 	// constructs regexes
 	let _ = CONFIG_CACHE.allowed_ports;
+	if let Some(header) = &CONFIG.server.real_ip_header {
+		hyper::header::HeaderName::try_from(header).expect("invalid server.real_ip_header");
+	}
 	// validates wisp config
 	CONFIG.wisp.to_opts().await.unwrap();
 	// constructs resolver
@@ -421,6 +446,19 @@ impl StatsEndpoint {
 	}
 }
 
+impl ServerConfig {
+	/// Port of the separate TCP stats listener, if there is one.
+	#[doc(hidden)]
+	pub fn stats_port(&self) -> Option<u16> {
+		match &self.stats_endpoint {
+			Some(StatsEndpoint::SeparateServer((SocketType::Tcp | SocketType::TlsTcp, addr))) => {
+				addr.rsplit_once(':')?.1.parse().ok()
+			}
+			_ => None,
+		}
+	}
+}
+
 impl Default for ServerConfig {
 	fn default() -> Self {
 		Self {
@@ -436,6 +474,7 @@ impl Default for ServerConfig {
 			stats_hide_clients: false,
 
 			use_real_ip_headers: false,
+			real_ip_header: None,
 			non_ws_response: ":3".to_string(),
 			allowed_origins: Vec::new(),
 
@@ -711,6 +750,30 @@ pub struct Cli {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn port_ranges() {
+		assert_eq!(port_range(&vec![80, 443]), 80..=443);
+		assert_eq!(port_range(&vec![80, 80]), 80..=80);
+		for bad in [vec![443, 80], vec![80, 443, 8080], vec![80], vec![]] {
+			assert!(std::panic::catch_unwind(|| port_range(&bad)).is_err(), "{bad:?}");
+		}
+	}
+
+	#[test]
+	fn stats_port_of_separate_tcp_listener() {
+		let port = |endpoint| {
+			ServerConfig {
+				stats_endpoint: Some(endpoint),
+				..ServerConfig::default()
+			}
+			.stats_port()
+		};
+		let separate = |ty, addr: &str| StatsEndpoint::SeparateServer((ty, addr.to_string()));
+		assert_eq!(port(separate(SocketType::Tcp, "[::1]:4001")), Some(4001));
+		assert_eq!(port(separate(SocketType::Unix, "/run/stats:1")), None);
+		assert_eq!(port(StatsEndpoint::SameServer("/stats".to_string())), None);
+	}
 
 	#[test]
 	fn auth_required_needs_a_required_extension() {
