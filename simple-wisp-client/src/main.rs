@@ -4,7 +4,10 @@ use clap::Parser;
 use ed25519_dalek::pkcs8::DecodePrivateKey;
 use futures::{future::select_all, FutureExt, SinkExt};
 use humantime::format_duration;
-use hyper::Uri;
+use hyper::{
+	header::{HeaderValue, SEC_WEBSOCKET_PROTOCOL},
+	Uri,
+};
 use sha2::{Digest, Sha256};
 use simple_moving_average::{SingleSumSMA, SMA};
 use std::{
@@ -121,13 +124,12 @@ async fn create_mux(
 		opts.wisp, opts.packet_size, opts.tcp, opts.streams,
 	);
 
-	let (rx, tx) = TokioWebsocketsTransport(
-		tokio_websockets::ClientBuilder::from_uri(opts.wisp.clone())
-			.connect()
-			.await?
-			.0,
-	)
-	.split_fast();
+	let mut ws = tokio_websockets::ClientBuilder::from_uri(opts.wisp.clone());
+	if opts.wisp_v2 {
+		// asks the server for v2, the value doesn't matter
+		ws = ws.add_header(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("wisp-v2"))?;
+	}
+	let (rx, tx) = TokioWebsocketsTransport(ws.connect().await?.0).split_fast();
 
 	let mut extensions: Vec<AnyProtocolExtensionBuilder> = Vec::new();
 	let mut extension_ids: Vec<u8> = Vec::new();
