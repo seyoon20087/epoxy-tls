@@ -145,7 +145,8 @@ pub struct ServerConfig {
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	pub allowed_origins: Vec<String>,
 
-	/// Max WebSocket message (or length-delimited frame) size that can be recieved.
+	/// Max WebSocket message (or length-delimited frame) size that can be recieved. This includes
+	/// the 5 byte Wisp header: libcurl.js sends 64 KiB of data per packet, so it needs 65541.
 	pub max_message_size: usize,
 	/// Max client connections open at once (0 = unlimited). Connections over the limit are
 	/// closed as soon as they are accepted. Keep this plus `stream.max_outbound_connections`
@@ -478,7 +479,7 @@ impl Default for ServerConfig {
 			non_ws_response: ":3".to_string(),
 			allowed_origins: Vec::new(),
 
-			max_message_size: 64 * 1024,
+			max_message_size: 64 * 1024 + 5,
 			max_connections: 4096,
 			max_connections_per_ip: 0,
 

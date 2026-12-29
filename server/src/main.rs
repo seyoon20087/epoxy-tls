@@ -527,6 +527,7 @@ mod tests {
 
 	#[test]
 	fn buffered_worst_case_of_defaults() {
+		const MESSAGE: u64 = 64 * 1024 + 5;
 		let (wisp, server, stream) = (
 			config::WispConfig::default(),
 			config::ServerConfig::default(),
@@ -539,7 +540,7 @@ mod tests {
 				stream.max_streams_per_client,
 				stream.max_outbound_connections
 			),
-			(8 << 20, 2 << 30, 128 << 30)
+			(128 * MESSAGE, 256 * 128 * MESSAGE, 16384 * 128 * MESSAGE)
 		);
 		assert_eq!(buffered_worst_case(u32::MAX, usize::MAX, 2, 2).2, u64::MAX);
 		assert!(mem_total().is_none_or(|x| x > 0));
