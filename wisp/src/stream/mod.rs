@@ -58,6 +58,8 @@ pub struct MuxStreamRead<W: TransportWrite> {
 	info: Arc<StreamInfo>,
 
 	read_cnt: u32,
+	/// A CONTINUE is in the sink but not flushed yet.
+	continue_queued: bool,
 	chunk: Option<Payload>,
 }
 
@@ -74,6 +76,7 @@ impl<W: TransportWrite> MuxStreamRead<W> {
 
 			chunk: None,
 			read_cnt: 0,
+			continue_queued: false,
 		}
 	}
 
@@ -128,17 +131,28 @@ impl<W: TransportWrite> Stream for MuxStreamRead<W> {
 			if self.read_cnt > self.info.target_flow_control {
 				ready!(self.write.poll_lock(cx));
 				// not `ready_or_wait!`: `chunk` has to be stashed for the retry
-				let Poll::Ready(readied) = self.write.get().poll_ready(cx) else {
-					self.write.unlock_and_wait(cx);
-					self.chunk = Some(chunk);
-					return Poll::Pending;
-				};
-				unlock_some!(self.write, readied);
-				let pkt =
-					Packet::new_continue(self.info.id, self.info.flow_add(self.read_cnt)).encode();
-				unlock_some!(self.write, self.write.get().start_send(pkt));
+				macro_rules! ready_or_stash {
+					($x:expr) => {{
+						let Poll::Ready(readied) = $x else {
+							self.write.unlock_and_wait(cx);
+							self.chunk = Some(chunk);
+							return Poll::Pending;
+						};
+						unlock_some!(self.write, readied);
+					}};
+				}
+				if !self.continue_queued {
+					ready_or_stash!(self.write.get().poll_ready(cx));
+					let pkt = Packet::new_continue(self.info.id, self.info.flow_add(self.read_cnt))
+						.encode();
+					unlock_some!(self.write, self.write.get().start_send(pkt));
+					self.continue_queued = true;
+				}
+				// the client may be waiting for this, and nothing else has to flush the sink
+				ready_or_stash!(self.write.get().poll_flush(cx));
 				self.write.unlock();
 
+				self.continue_queued = false;
 				self.read_cnt = 0;
 			}
 		}
