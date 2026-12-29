@@ -277,7 +277,8 @@ impl ProtocolExtensionBuilder for CertAuthProtocolExtensionBuilder {
 				let cert_type = SupportedCertificateTypes::from_bits(bytes.get_u8())
 					.ok_or(WispError::CertAuthExtensionSigInvalid)?;
 				let hash = bytes.split_to(32);
-				let sig = Signature::from_slice(&bytes).map_err(CertAuthError::from)?;
+				let sig = Signature::from_slice(&bytes)
+					.map_err(|_| WispError::CertAuthExtensionSigInvalid)?;
 				let is_valid = verifiers
 					.iter()
 					.filter(|x| x.cert_type == cert_type && x.hash == *hash)

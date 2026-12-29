@@ -1,6 +1,7 @@
 //! Checks the multiplexors against raw packets, as described in the Wisp v1 and v2 specs.
 
 use std::{
+	collections::HashMap,
 	pin::Pin,
 	sync::{Arc, Mutex},
 	task::{Context, Poll},
@@ -10,8 +11,8 @@ use std::{
 use bytes::Bytes;
 use futures::{channel::mpsc, AsyncWriteExt, Sink, SinkExt, StreamExt};
 use wisp_mux::{
-	extensions::udp::UdpProtocolExtensionBuilder,
-	packet::StreamType, stream::MuxStream, ws::TransportWrite, ClientMux, ServerMux, WispError,
+	extensions::{password::PasswordProtocolExtensionBuilder, udp::UdpProtocolExtensionBuilder},
+	packet::{CloseReason, StreamType}, stream::MuxStream, ws::TransportWrite, ClientMux, ServerMux, WispError,
 	WispV2Handshake,
 };
 
@@ -287,4 +288,56 @@ async fn udp_needs_the_extension() {
 			assert_eq!(drain(&mut from_mux).await, [&[CLOSE, 1, 0, 0, 0, 0x41][..]]);
 		}
 	}
+}
+
+#[tokio::test]
+async fn server_rejects_handshakes_with_a_reason() {
+	for (info, reason) in [
+		// no credentials, wrong password, incompatible version, truncated extension
+		(&b"\x02\x01"[..], Some(0xc2)),
+		(b"\x02\x01\x02\x03\0\0\0\x01ux", Some(0xc0)),
+		(b"\x03\x00", Some(0x04)),
+		(b"\x02\x01\x02\xff\0\0\0\x01", Some(0x01)),
+		(b"\x02\x01\x02\x03\0\0\0\x01up", None),
+	] {
+		let (to_mux, rx, tx, mut from_mux) = pipe();
+		send(&to_mux, INFO, 0, info);
+		let users = HashMap::from([("u".to_string(), "p".to_string())]);
+		let password = PasswordProtocolExtensionBuilder::new_server(users, true);
+		let handshake = WispV2Handshake::new(vec![password.into()]);
+		let res = ServerMux::new(rx, tx, 4, Some(handshake)).await;
+		assert_eq!(res.is_err(), reason.is_some(), "{info:?}");
+
+		let packets = drain(&mut from_mux).await;
+		assert_eq!((packets.len(), packets[0][0]), (2, INFO), "{info:?}");
+		match reason {
+			Some(reason) => assert_eq!(packets[1][..], [CLOSE, 0, 0, 0, 0, reason], "{info:?}"),
+			None => assert_eq!(packets[1][0], CONTINUE),
+		}
+	}
+}
+
+#[tokio::test]
+async fn client_handshake_rejections() {
+	// the server rejects us
+	for v2 in [false, true] {
+		let (to_mux, rx, tx, mut from_mux) = pipe();
+		if v2 {
+			send(&to_mux, INFO, 0, b"\x02\x01");
+		}
+		send(&to_mux, CLOSE, 0, &[0xc2]);
+		let res = ClientMux::new(rx, tx, v2.then(|| WispV2Handshake::new(Vec::new()))).await;
+		assert!(matches!(
+			res.err(),
+			Some(WispError::HandshakeRejected(CloseReason::ExtensionsAuthRequired))
+		));
+		assert!(!drain(&mut from_mux).await.iter().any(|x| x[0] == CLOSE));
+	}
+
+	// we reject the server
+	let (to_mux, rx, tx, mut from_mux) = pipe();
+	send(&to_mux, INFO, 0, b"\x03\x00");
+	let res = ClientMux::new(rx, tx, Some(WispV2Handshake::new(Vec::new()))).await;
+	assert!(res.is_err());
+	assert_eq!(drain(&mut from_mux).await, [&[CLOSE, 0, 0, 0, 0, 0x04][..]]);
 }

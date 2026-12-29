@@ -86,11 +86,42 @@ fn validate_continue_packet(packet: &Packet) -> Result<u32, WispError> {
 		return Err(WispError::InvalidStreamId(packet.stream_id));
 	}
 
-	let PacketType::Continue(continue_packet) = packet.packet_type else {
-		return Err(WispError::InvalidPacketType(packet.packet_type.get_type()));
+	match &packet.packet_type {
+		PacketType::Continue(x) => Ok(x.buffer_remaining),
+		PacketType::Close(x) => Err(WispError::HandshakeRejected(x.reason)),
+		x => Err(WispError::InvalidPacketType(x.get_type())),
+	}
+}
+
+/// Tell the other side why the handshake failed, then close the connection.
+async fn reject_handshake<W: TransportWrite>(err: &WispError, tx: &mut LockedWebSocketWrite<W>) {
+	use WispError as E;
+	let reason = match err {
+		E::PasswordExtensionCredsInvalid => CloseReason::ExtensionsPasswordAuthFailed,
+		E::CertAuthExtensionSigInvalid => CloseReason::ExtensionsCertAuthFailed,
+		E::PasswordExtensionNoCreds | E::CertAuthExtensionNoKey => {
+			CloseReason::ExtensionsAuthRequired
+		}
+		E::IncompatibleProtocolVersion(..)
+		| E::ExtensionsNotSupported(_)
+		| E::ExtensionImplNotSupported
+		| E::CertAuthExtensionCertTypeInvalid => CloseReason::ExtensionsIncompatible,
+		// the other side is already gone or knows
+		E::WsImplError(_) | E::WsImplSocketClosed | E::HandshakeRejected(_) => return,
+		_ => CloseReason::Unknown,
 	};
 
-	Ok(continue_packet.buffer_remaining)
+	// the handshake error matters more than failing to report it
+	tx.lock().await;
+	if tx
+		.get()
+		.send(Packet::new_close(0, reason).encode())
+		.await
+		.is_ok()
+	{
+		let _ = tx.get().close().await;
+	}
+	tx.unlock();
 }
 
 fn get_supported_extensions(
@@ -113,12 +144,6 @@ trait MultiplexorImpl<W: TransportWrite> {
 		tx: &mut LockedWebSocketWrite<W>,
 		v2: Option<WispV2Handshake>,
 	) -> Result<WispHandshakeResult, WispError>;
-
-	async fn handle_error(
-		&mut self,
-		err: WispError,
-		tx: &mut LockedWebSocketWrite<W>,
-	) -> Result<WispError, WispError>;
 }
 
 #[expect(private_bounds)]
@@ -178,7 +203,10 @@ impl<M: MultiplexorImpl<W>, W: TransportWrite> Multiplexor<M, W> {
 				},
 				Box::pin(mux_result.mux.into_future()),
 			)),
-			Err(x) => Err(muxer.handle_error(x, &mut tx).await?),
+			Err(err) => {
+				reject_handshake(&err, &mut tx).await;
+				Err(err)
+			}
 		}
 	}
 

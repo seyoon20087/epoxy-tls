@@ -2,7 +2,7 @@
 
 use std::error::Error;
 
-use packet::WispVersion;
+use packet::{CloseReason, WispVersion};
 use thiserror::Error as ErrorDerive;
 
 pub mod extensions;
@@ -34,6 +34,10 @@ pub enum WispError {
 	/// The Wisp protocol version was incompatible.
 	#[error("Incompatible Wisp protocol version: found {0} but needed {1}")]
 	IncompatibleProtocolVersion(WispVersion, WispVersion),
+
+	/// The other side rejected the connection during the handshake.
+	#[error("Connection rejected: {0}")]
+	HandshakeRejected(CloseReason),
 
 	/// The stream was closed already.
 	#[error("Stream already closed")]

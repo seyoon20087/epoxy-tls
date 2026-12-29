@@ -1,8 +1,13 @@
 use futures::SinkExt;
 
 use crate::{
+	extensions::{
+		password::{PasswordProtocolExtension, PasswordProtocolExtensionBuilder},
+		AnyProtocolExtension, AnyProtocolExtensionBuilder, ProtocolExtensionBuilderListExt,
+		ProtocolExtensionListExt,
+	},
 	locked_sink::LockedWebSocketWrite,
-	packet::{CloseReason, ConnectPacket, MaybeInfoPacket, Packet, StreamType},
+	packet::{ConnectPacket, MaybeInfoPacket, Packet, StreamType},
 	stream::MuxStream,
 	ws::{TransportRead, TransportReadExt, TransportWrite},
 	Role, WispError,
@@ -14,6 +19,50 @@ use super::{
 	send_info_packet, Multiplexor, MultiplexorImpl, MuxResult, WispHandshakeResult,
 	WispHandshakeResultKind, WispV2Handshake,
 };
+
+/// Check that the client authenticated if it has to. When several methods are required, the client
+/// may choose which one to use.
+fn check_required_auth(
+	builders: &[AnyProtocolExtensionBuilder],
+	supported: &[AnyProtocolExtension],
+) -> Result<(), WispError> {
+	let mut missing = None;
+
+	#[cfg(feature = "certificate")]
+	{
+		use crate::extensions::cert::{
+			CertAuthProtocolExtension, CertAuthProtocolExtensionBuilder,
+		};
+
+		if supported
+			.find_extension::<CertAuthProtocolExtension>()
+			.is_some()
+		{
+			return Ok(());
+		}
+		if builders
+			.find_extension::<CertAuthProtocolExtensionBuilder>()
+			.is_some_and(|x| x.is_required() == Some(true))
+		{
+			missing = Some(WispError::CertAuthExtensionNoKey);
+		}
+	}
+
+	if supported
+		.find_extension::<PasswordProtocolExtension>()
+		.is_some()
+	{
+		return Ok(());
+	}
+	if builders
+		.find_extension::<PasswordProtocolExtensionBuilder>()
+		.is_some_and(|x| x.is_required() == Some(true))
+	{
+		missing = Some(WispError::PasswordExtensionNoCreds);
+	}
+
+	missing.map_or(Ok(()), Err)
+}
 
 pub(crate) struct ServerActor<W: TransportWrite> {
 	stream_tx: flume::Sender<(ConnectPacket, MuxStream<W>)>,
@@ -79,6 +128,8 @@ impl<W: TransportWrite> MultiplexorImpl<W> for ServerImpl<W> {
 					let mut supported_extensions =
 						get_supported_extensions(info.extensions, &mut builders);
 
+					check_required_auth(&builders, &supported_extensions)?;
+
 					handle_handshake(rx, tx, &mut supported_extensions).await?;
 
 					tx.lock().await;
@@ -120,34 +171,6 @@ impl<W: TransportWrite> MultiplexorImpl<W> for ServerImpl<W> {
 				downgraded: false,
 				buffer_size: self.buffer_size,
 			})
-		}
-	}
-
-	async fn handle_error(
-		&mut self,
-		err: WispError,
-		tx: &mut LockedWebSocketWrite<W>,
-	) -> Result<WispError, WispError> {
-		match err {
-			WispError::PasswordExtensionCredsInvalid => {
-				tx.lock().await;
-				tx.get()
-					.send(Packet::new_close(0, CloseReason::ExtensionsPasswordAuthFailed).encode())
-					.await?;
-				tx.get().close().await?;
-				tx.unlock();
-				Ok(err)
-			}
-			WispError::CertAuthExtensionSigInvalid => {
-				tx.lock().await;
-				tx.get()
-					.send(Packet::new_close(0, CloseReason::ExtensionsCertAuthFailed).encode())
-					.await?;
-				tx.get().close().await?;
-				tx.unlock();
-				Ok(err)
-			}
-			x => Ok(x),
 		}
 	}
 }

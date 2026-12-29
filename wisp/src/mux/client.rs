@@ -117,14 +117,6 @@ impl<W: TransportWrite> MultiplexorImpl<W> for ClientImpl {
 			})
 		}
 	}
-
-	async fn handle_error(
-		&mut self,
-		err: WispError,
-		_: &mut LockedWebSocketWrite<W>,
-	) -> Result<WispError, WispError> {
-		Ok(err)
-	}
 }
 
 impl<W: TransportWrite> Multiplexor<ClientImpl, W> {
