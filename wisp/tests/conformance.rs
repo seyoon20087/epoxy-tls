@@ -182,3 +182,57 @@ async fn client_respects_window() {
 			.unwrap();
 	}
 }
+
+#[tokio::test]
+async fn compliant_client_never_loses_data() {
+	// `in_flight`: packets the client sent that the server hasn't received yet when it renews the
+	// window, which it does after reading a bit over 90% of it
+	for (buffer_size, in_flight) in [(1u32, 0), (10, 0), (128, 12)] {
+		let (to_mux, rx, tx, mut from_mux) = pipe();
+		let (_mux, mut stream) = v1_server(&to_mux, rx, tx, buffer_size).await;
+		drain(&mut from_mux).await;
+
+		let (mut sent, mut read) = (0u32, 0u32);
+		let mut window = buffer_size;
+		for _ in 0..5 {
+			let arrive = |sent: &mut u32, n: u32| {
+				for _ in 0..n {
+					send(&to_mux, DATA, 1, &sent.to_le_bytes());
+					*sent += 1;
+				}
+			};
+			arrive(&mut sent, window - in_flight);
+			while read < sent {
+				let data = stream.next().await.unwrap().unwrap();
+				assert_eq!(data[..], read.to_le_bytes(), "buffer {buffer_size}");
+				read += 1;
+			}
+			let continues = continue_values(&drain(&mut from_mux).await);
+			arrive(&mut sent, in_flight);
+			window = *continues.last().expect("window should be renewed");
+			assert!(window <= buffer_size);
+		}
+		// spends the whole window while nothing is being read
+		for _ in 0..window {
+			send(&to_mux, DATA, 1, &sent.to_le_bytes());
+			sent += 1;
+		}
+		assert!(!drain(&mut from_mux).await.iter().any(|x| x[0] == CLOSE));
+		while read < sent {
+			assert_eq!(stream.next().await.unwrap().unwrap()[..], read.to_le_bytes());
+			read += 1;
+		}
+	}
+}
+
+#[tokio::test]
+async fn overrunning_the_window_closes_the_stream() {
+	let (to_mux, rx, tx, mut from_mux) = pipe();
+	let (_mux, mut stream) = v1_server(&to_mux, rx, tx, 4).await;
+	drain(&mut from_mux).await;
+	for _ in 0..5 {
+		send(&to_mux, DATA, 1, b"x");
+	}
+	assert_eq!(drain(&mut from_mux).await, [&[CLOSE, 1, 0, 0, 0, 0x49][..]]);
+	assert!(stream.next().await.is_none());
+}

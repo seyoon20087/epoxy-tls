@@ -38,9 +38,8 @@ pub(crate) type StreamMap = FxHashMap<u32, StreamMapValue>;
 pub(crate) struct StreamMapValue {
 	pub info: Arc<StreamInfo>,
 	pub stream: flume::Sender<Payload>,
-	/// Close the stream (instead of dropping data) when its queue is full. Only ever set with
-	/// the `bounded-stream-queues` feature.
-	pub close_on_full: bool,
+	/// Close the stream with this reason (instead of dropping data) when its queue is full.
+	pub close_on_full: Option<CloseReason>,
 }
 
 /// Queue length (in messages) for streams that have no Wisp flow control, with the
@@ -96,24 +95,9 @@ impl StreamInfo {
 	pub fn flow_set(&self, amt: u32) {
 		self.flow_control.store(amt, Ordering::Relaxed);
 	}
-	pub fn flow_add(&self, amt: u32) -> u32 {
-		let new = self
-			.flow_control
-			.load(Ordering::Relaxed)
-			.saturating_add(amt);
-		self.flow_control.store(new, Ordering::Relaxed);
-		new
-	}
-	pub fn flow_sub(&self, amt: u32) -> u32 {
-		let new = self
-			.flow_control
-			.load(Ordering::Relaxed)
-			.saturating_sub(amt);
-		self.flow_control.store(new, Ordering::Relaxed);
-		new
-	}
 	pub fn flow_dec(&self) {
-		self.flow_sub(1);
+		let new = self.flow_control.load(Ordering::Relaxed).saturating_sub(1);
+		self.flow_control.store(new, Ordering::Relaxed);
 	}
 	pub fn flow_empty(&self) -> bool {
 		self.flow_control.load(Ordering::Relaxed) == 0
@@ -396,11 +380,14 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor<W>> MuxInner<R, W,
 		} else {
 			flume::unbounded()
 		};
-		// Dropping data would silently corrupt a reliable stream, so a ClientMux TCP stream is
-		// closed instead. UDP (FlowControl::Disabled) just drops, and server-side flow-controlled
-		// streams keep dropping on overflow as before (the client broke flow control).
-		let close_on_full = cfg!(feature = "bounded-stream-queues")
-			&& flow == FlowControl::EnabledTrackAmount;
+		// Dropping data would silently corrupt a reliable stream, so it is closed instead. On a
+		// server that means the client broke flow control. UDP (FlowControl::Disabled) just drops.
+		let close_on_full = match flow {
+			FlowControl::EnabledSendMessages => Some(CloseReason::ServerStreamThrottled),
+			// never full without the `bounded-stream-queues` feature
+			FlowControl::EnabledTrackAmount => Some(CloseReason::ClientUnexpected),
+			FlowControl::Disabled => None,
+		};
 
 		let info = Arc::new(StreamInfo::new(id, flow, self.buffer_size));
 		let val = StreamMapValue {
@@ -432,16 +419,15 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor<W>> MuxInner<R, W,
 
 			P::Data(data) => {
 				// only this task sends into the queue, so `is_full` can't race another sender
-				if let Some(stream) = self
+				if let Some(reason) = self
 					.streams
 					.get(&packet.stream_id)
-					.filter(|x| x.close_on_full && x.stream.is_full())
+					.filter(|x| x.stream.is_full())
+					.and_then(|x| x.close_on_full)
 				{
-					let id = stream.info.id;
+					let id = packet.stream_id;
 					if let Some(stream) = self.streams.remove(&id) {
-						let close = ClosePacket {
-							reason: CloseReason::ClientUnexpected,
-						};
+						let close = ClosePacket { reason };
 						Self::close_stream(stream, close);
 						self.tx.lock().await;
 						let ret = self

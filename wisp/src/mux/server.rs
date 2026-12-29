@@ -4,7 +4,7 @@ use crate::{
 	locked_sink::LockedWebSocketWrite,
 	packet::{CloseReason, ConnectPacket, MaybeInfoPacket, Packet, StreamType},
 	stream::MuxStream,
-	ws::{Payload, TransportRead, TransportReadExt, TransportWrite},
+	ws::{TransportRead, TransportReadExt, TransportWrite},
 	Role, WispError,
 };
 
@@ -28,20 +28,6 @@ impl<W: TransportWrite> MultiplexorActor<W> for ServerActor<W> {
 		self.stream_tx
 			.send((pkt, stream))
 			.map_err(|_| WispError::MuxMessageFailedToSend)
-	}
-
-	fn handle_data_packet(
-		&mut self,
-		id: u32,
-		pkt: Payload,
-		streams: &mut StreamMap,
-	) -> Result<(), WispError> {
-		if let Some(stream) = streams.get(&id) {
-			if stream.stream.try_send(pkt).is_ok() {
-				stream.info.flow_dec();
-			}
-		}
-		Ok(())
 	}
 
 	fn handle_continue_packet(

@@ -143,8 +143,9 @@ impl<W: TransportWrite> Stream for MuxStreamRead<W> {
 				}
 				if !self.continue_queued {
 					ready_or_stash!(self.write.get().poll_ready(cx));
-					let pkt = Packet::new_continue(self.info.id, self.info.flow_add(self.read_cnt))
-						.encode();
+					// only what was read: packets still in flight can use up the rest of the old
+					// window, so granting that again would overfill the queue
+					let pkt = Packet::new_continue(self.info.id, self.read_cnt).encode();
 					unlock_some!(self.write, self.write.get().start_send(pkt));
 					self.continue_queued = true;
 				}
