@@ -115,12 +115,18 @@ impl<W: TransportWrite> MuxStreamAsyncWrite<W> {
 	}
 }
 
+/// Most data to put in one packet, so that it fits in 64 KiB with its 5 byte header. Servers limit
+/// the message size. Has to be at least 65507, or the largest UDP datagrams would be split.
+const MAX_WRITE_LEN: usize = 64 * 1024 - 5;
+
 impl<W: TransportWrite> AsyncWrite for MuxStreamAsyncWrite<W> {
 	fn poll_write(
 		mut self: Pin<&mut Self>,
 		cx: &mut Context<'_>,
 		buf: &[u8],
 	) -> Poll<io::Result<usize>> {
+		let buf = &buf[..buf.len().min(MAX_WRITE_LEN)];
+
 		ready!(self.write.poll_lock(cx));
 
 		// drive any in-flight write first: the sink may track only one pending write, and

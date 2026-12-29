@@ -351,3 +351,38 @@ async fn client_handshake_rejections() {
 	assert!(res.is_err());
 	assert_eq!(drain(&mut from_mux).await, [&[CLOSE, 0, 0, 0, 0, 0x04][..]]);
 }
+
+#[tokio::test]
+async fn large_writes_are_split() {
+	let (to_mux, rx, tx, mut from_mux) = pipe();
+	send(&to_mux, CONTINUE, 0, &2u32.to_le_bytes());
+	let (mux, fut) = ClientMux::new(rx, tx, None)
+		.await
+		.unwrap()
+		.with_no_required_extensions();
+	tokio::spawn(fut);
+	let stream = mux
+		.new_stream(StreamType::Tcp, "a.b".into(), 80)
+		.await
+		.unwrap();
+	let id = stream.get_stream_id();
+
+	let data: Vec<u8> = (0..200_000u32).map(|x| (x % 251) as u8).collect();
+	let expected = data.clone();
+	let writer = tokio::spawn(async move { stream.into_async_rw().write_all(&data).await });
+
+	let mut received = Vec::new();
+	// 4 packets, which takes two windows
+	for _ in 0..2 {
+		let packets = drain(&mut from_mux).await;
+		let packets: Vec<_> = packets.iter().filter(|x| x[0] == DATA).collect();
+		assert_eq!(packets.len(), 2);
+		for packet in packets {
+			assert!(packet.len() <= 64 * 1024);
+			received.extend_from_slice(&packet[5..]);
+		}
+		send(&to_mux, CONTINUE, id, &2u32.to_le_bytes());
+	}
+	writer.await.unwrap().unwrap();
+	assert!(received == expected);
+}
