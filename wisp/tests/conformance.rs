@@ -8,8 +8,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::{channel::mpsc, Sink, SinkExt, StreamExt};
-use wisp_mux::{stream::MuxStream, ws::TransportWrite, ServerMux, WispError};
+use futures::{channel::mpsc, AsyncWriteExt, Sink, SinkExt, StreamExt};
+use wisp_mux::{
+	packet::StreamType, stream::MuxStream, ws::TransportWrite, ClientMux, ServerMux, WispError,
+};
 
 type ToMux = mpsc::UnboundedSender<Result<Bytes, WispError>>;
 type FromMux = mpsc::UnboundedReceiver<Bytes>;
@@ -17,6 +19,7 @@ type FromMux = mpsc::UnboundedReceiver<Bytes>;
 const CONNECT: u8 = 1;
 const DATA: u8 = 2;
 const CONTINUE: u8 = 3;
+const CLOSE: u8 = 4;
 
 const TCP_HOST: &[u8] = b"\x01\x50\x00a.b";
 
@@ -120,4 +123,62 @@ async fn continue_is_flushed_once() {
 	}
 	// the first is the handshake
 	assert_eq!(continue_values(&sink.0.lock().unwrap().1), [10, 10]);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Write {
+	Send,
+	FeedThenFlush,
+	AsyncWrite,
+}
+
+#[tokio::test]
+async fn client_respects_window() {
+	for style in [Write::Send, Write::FeedThenFlush, Write::AsyncWrite] {
+		let (to_mux, rx, tx, mut from_mux) = pipe();
+		send(&to_mux, CONTINUE, 0, &4u32.to_le_bytes());
+		let (mux, fut) = ClientMux::new(rx, tx, None)
+			.await
+			.unwrap()
+			.with_no_required_extensions();
+		tokio::spawn(fut);
+		let mut stream = mux
+			.new_stream(StreamType::Tcp, "a.b".into(), 80)
+			.await
+			.unwrap();
+		let id = stream.get_stream_id();
+
+		// writes until it fails
+		let writer = tokio::spawn(async move {
+			let data = Bytes::from_static(b"x");
+			match style {
+				Write::Send => while stream.send(data.clone()).await.is_ok() {},
+				Write::FeedThenFlush => {
+					while stream.feed(data.clone()).await.is_ok() {
+						// flushes at every fill level of the window
+						if stream.feed(data.clone()).await.is_err() || stream.flush().await.is_err()
+						{
+							break;
+						}
+					}
+				}
+				Write::AsyncWrite => {
+					let mut stream = stream.into_async_rw();
+					while stream.write_all(&data).await.is_ok() {}
+				}
+			}
+		});
+		let data = |x: Vec<Bytes>| x.iter().filter(|x| x[0] == DATA).count();
+		assert_eq!(data(drain(&mut from_mux).await), 4, "{style:?}");
+		for window in [1u32, 7] {
+			send(&to_mux, CONTINUE, id, &window.to_le_bytes());
+			assert_eq!(data(drain(&mut from_mux).await), window as usize, "{style:?}");
+		}
+
+		send(&to_mux, CLOSE, id, &[2]);
+		tokio::time::timeout(Duration::from_secs(1), writer)
+			.await
+			.expect("writer should notice the close")
+			.unwrap();
+	}
 }

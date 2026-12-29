@@ -1,10 +1,10 @@
 use std::{
 	pin::pin,
 	sync::{
-		atomic::{AtomicU32, AtomicU8, Ordering},
+		atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
 		Arc, Mutex,
 	},
-	task::Context,
+	task::{Context, Poll},
 };
 
 use futures::{channel::oneshot, stream::unfold, SinkExt, StreamExt};
@@ -68,6 +68,7 @@ pub(crate) struct StreamInfo {
 	pub flow_status: FlowControl,
 	pub target_flow_control: u32,
 	flow_control: AtomicU32,
+	closed: AtomicBool,
 	close_reason: AtomicU8,
 	flow_waker: Mutex<Waiter>,
 }
@@ -87,6 +88,7 @@ impl StreamInfo {
 			target_flow_control: target,
 			flow_control: AtomicU32::new(buffer_size),
 			flow_waker: Mutex::new(Waiter::Woken),
+			closed: AtomicBool::new(false),
 			close_reason: AtomicU8::new(CloseReason::Unknown.into()),
 		}
 	}
@@ -129,6 +131,24 @@ impl StreamInfo {
 			drop(waiter);
 
 			waker.wake();
+		}
+	}
+
+	/// Wait until the other side can take another DATA packet. Errors if the stream was closed
+	/// instead. Flush before calling this: the other side may need what is queued to continue.
+	pub fn poll_flow(&self, cx: &mut Context<'_>) -> Poll<Result<(), WispError>> {
+		if self.flow_status != FlowControl::EnabledTrackAmount || !self.flow_empty() {
+			return Poll::Ready(Ok(()));
+		}
+
+		self.flow_register(cx);
+		// make sure we haven't raced `flow_wake`
+		if !self.flow_empty() {
+			Poll::Ready(Ok(()))
+		} else if self.closed.load(Ordering::Relaxed) {
+			Poll::Ready(Err(WispError::StreamAlreadyClosed))
+		} else {
+			Poll::Pending
 		}
 	}
 
@@ -396,6 +416,9 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor<W>> MuxInner<R, W,
 	fn close_stream(stream: StreamMapValue, close: ClosePacket) {
 		drop(stream.stream);
 		stream.info.set_reason(close.reason);
+		stream.info.closed.store(true, Ordering::Relaxed);
+		// a writer may be waiting for a CONTINUE that won't come
+		stream.info.flow_wake();
 	}
 
 	async fn handle_packet(&mut self, packet: Packet<'static>) -> Result<bool, WispError> {

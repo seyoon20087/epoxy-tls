@@ -256,11 +256,7 @@ impl<W: TransportWrite> Sink<Payload> for MuxStreamWrite<W> {
 			return Poll::Ready(Err(WispError::StreamAlreadyClosed));
 		}
 
-		if self.info.flow_status == FlowControl::EnabledTrackAmount && self.info.flow_empty() {
-			self.info.flow_register(cx);
-			return Poll::Pending;
-		}
-
+		// goes first: `chunk` already has its place in the flow control window
 		if self.chunk.is_some() {
 			ready!(self.write.poll_lock(cx));
 			unlock!(
@@ -269,6 +265,11 @@ impl<W: TransportWrite> Sink<Payload> for MuxStreamWrite<W> {
 			);
 			unlock!(self.write, self.maybe_write());
 			self.write.unlock();
+		}
+
+		if self.info.flow_status == FlowControl::EnabledTrackAmount && self.info.flow_empty() {
+			ready!(self.as_mut().poll_flush(cx))?;
+			ready!(self.info.poll_flow(cx))?;
 		}
 
 		Poll::Ready(Ok(()))

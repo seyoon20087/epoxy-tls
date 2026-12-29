@@ -13,6 +13,7 @@ use pin_project::pin_project;
 
 use crate::{
 	locked_sink::LockedWebSocketWrite,
+	mux::inner::FlowControl,
 	packet::{ClosePacket, CloseReason, Packet},
 	ws::{Payload, TransportWrite},
 	WispError,
@@ -126,11 +127,21 @@ impl<W: TransportWrite> AsyncWrite for MuxStreamAsyncWrite<W> {
 		// `start_send` would replace it along with whatever waker was parked on it
 		let mut sent = ready_or_wait!(self.write, cx, self.write.get().poll_flush(cx));
 		if sent.is_ok() {
+			let Poll::Ready(flow) = self.info.poll_flow(cx) else {
+				self.write.unlock();
+				return Poll::Pending;
+			};
+			sent = flow;
+		}
+		if sent.is_ok() {
 			sent = ready_or_wait!(self.write, cx, self.write.get().poll_ready(cx));
 		}
 		if sent.is_ok() {
 			let packet = Packet::new_data(self.info.id, buf);
 			sent = self.write.get().start_send(packet.encode());
+			if sent.is_ok() && self.info.flow_status == FlowControl::EnabledTrackAmount {
+				self.info.flow_dec();
+			}
 		}
 
 		self.write.unlock();
