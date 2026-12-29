@@ -32,6 +32,7 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 use crate::{
 	route::{WispResult, WispStreamWrite, WispWsStreamWrite},
 	limits,
+	proxy::PROXY,
 	stream::{redact_packet, ClientStream, ResolvedPacket},
 	CLIENTS, CONFIG,
 };
@@ -95,6 +96,24 @@ async fn copy_fast(
 	Ok(())
 }
 
+/// Close reason for an error from [`ClientStream::connect`].
+fn connect_error_reason(err: &anyhow::Error, proxied: bool) -> CloseReason {
+	use std::io::ErrorKind;
+
+	// may be about the proxy instead of the destination
+	if proxied {
+		return CloseReason::ServerStreamUnreachable;
+	}
+	if err.is::<tokio::time::error::Elapsed>() {
+		return CloseReason::ServerStreamConnectionTimedOut;
+	}
+	match err.downcast_ref::<std::io::Error>().map(std::io::Error::kind) {
+		Some(ErrorKind::ConnectionRefused) => CloseReason::ServerStreamConnectionRefused,
+		Some(ErrorKind::TimedOut) => CloseReason::ServerStreamConnectionTimedOut,
+		_ => CloseReason::ServerStreamUnreachable,
+	}
+}
+
 async fn resolve_stream(
 	connect: ConnectPacket,
 	muxstream: &MuxStream<WispStreamWrite>,
@@ -108,9 +127,13 @@ async fn resolve_stream(
 	let (stream, resolved_stream) = match resolved {
 		ResolvedPacket::Valid(connect) => {
 			let resolved = connect.clone();
-			let Ok(stream) = ClientStream::connect(connect).await else {
-				let _ = muxstream.close(CloseReason::ServerStreamUnreachable).await;
-				return None;
+			let stream = match ClientStream::connect(connect).await {
+				Ok(stream) => stream,
+				Err(err) => {
+					let reason = connect_error_reason(&err, PROXY.is_some());
+					let _ = muxstream.close(reason).await;
+					return None;
+				}
 			};
 			(stream, resolved)
 		}
@@ -450,4 +473,39 @@ pub async fn handle_wisp(stream: WispResult, is_v2: bool, id: String) -> anyhow:
 	debug!("[{id}] client disconnected");
 
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn connect_error_reasons() {
+		// wrapped the same way as in `ClientStream::connect`
+		let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+		let refused = anyhow::Error::from(refused).context("failed to connect to host");
+		assert_eq!(
+			connect_error_reason(&refused, false),
+			CloseReason::ServerStreamConnectionRefused
+		);
+		assert_eq!(
+			connect_error_reason(&refused, true),
+			CloseReason::ServerStreamUnreachable
+		);
+
+		let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+			.await
+			.context("timed out")
+			.context("failed to connect to host")
+			.unwrap_err();
+		assert_eq!(
+			connect_error_reason(&elapsed, false),
+			CloseReason::ServerStreamConnectionTimedOut
+		);
+
+		assert_eq!(
+			connect_error_reason(&anyhow::anyhow!("other"), false),
+			CloseReason::ServerStreamUnreachable
+		);
+	}
 }

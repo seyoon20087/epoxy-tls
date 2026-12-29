@@ -5,7 +5,7 @@ use bytes::Bytes;
 use futures_util::future::Either;
 use http_body_util::Full;
 use hyper::{
-	body::Incoming, header::SEC_WEBSOCKET_PROTOCOL, server::conn::http1::Builder,
+	body::Incoming, header::{HeaderValue, SEC_WEBSOCKET_PROTOCOL}, server::conn::http1::Builder,
 	service::service_fn, upgrade::OnUpgrade, HeaderMap, Request, Response, StatusCode,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -107,6 +107,18 @@ fn real_ip(headers: &HeaderMap, trusted: Option<&str>) -> Option<IpAddr> {
 	}
 }
 
+/// The subprotocol to answer with. The client may offer several, but the response can only name one.
+fn choose_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
+	headers
+		.get_all(SEC_WEBSOCKET_PROTOCOL)
+		.iter()
+		.filter_map(|x| x.to_str().ok())
+		.flat_map(|x| x.split(','))
+		.map(str::trim)
+		.find(|x| !x.is_empty())
+		.and_then(|x| HeaderValue::from_str(x).ok())
+}
+
 enum HttpUpgradeResult {
 	Wisp {
 		has_ws_protocol: bool,
@@ -168,11 +180,11 @@ where
 		None
 	};
 
-	let ws_protocol = headers.get(SEC_WEBSOCKET_PROTOCOL);
+	let has_ws_protocol = headers.contains_key(SEC_WEBSOCKET_PROTOCOL);
+	let ws_protocol = choose_protocol(headers);
 	let req_path = req.uri().path().to_string();
 
 	if req_path.ends_with(&(CONFIG.wisp.prefix.clone() + "/")) {
-		let has_ws_protocol = ws_protocol.is_some();
 		// Wispnet peers act as the Wisp *server*, so Wisp auth can't authenticate them. When auth
 		// is configured, don't let unauthenticated peers register (they'd fall through to a
 		// normal, authenticated Wisp connection instead).
@@ -195,7 +207,7 @@ where
 		});
 		if let Some(protocol) = ws_protocol {
 			resp.headers_mut()
-				.append(SEC_WEBSOCKET_PROTOCOL, protocol.clone());
+				.append(SEC_WEBSOCKET_PROTOCOL, protocol);
 		}
 	} else if CONFIG.wisp.allow_wsproxy && CONFIG.wisp.auth_extension.is_none() {
 		// wsproxy has no way to authenticate, so it must not be reachable when Wisp auth is on
@@ -337,6 +349,21 @@ pub async fn route(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn answers_with_one_protocol() {
+		let choose = |values: &[&str]| {
+			let mut headers = HeaderMap::new();
+			for x in values {
+				headers.append(SEC_WEBSOCKET_PROTOCOL, x.parse().unwrap());
+			}
+			choose_protocol(&headers)
+		};
+		assert_eq!(choose(&["a"]).unwrap(), "a");
+		assert_eq!(choose(&["a, b"]).unwrap(), "a");
+		assert_eq!(choose(&["", " ,b", "c"]).unwrap(), "b");
+		assert!(choose(&[]).is_none());
+	}
 
 	#[test]
 	fn real_ip_ignores_what_the_client_sent() {
