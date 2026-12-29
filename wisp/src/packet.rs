@@ -400,6 +400,8 @@ impl MaybeInfoPacket<'static> {
 
 pub(crate) enum MaybeExtensionPacket<'a> {
 	Packet(Packet<'a>),
+	/// A CONNECT that couldn't be parsed, with its stream ID.
+	InvalidConnect(u32),
 	ExtensionHandled,
 }
 
@@ -418,10 +420,15 @@ impl MaybeExtensionPacket<'static> {
 		let stream_id = packet.get_u32_le();
 
 		if (0x01..=0x04).contains(&ty) {
-			Ok(Self::Packet(Packet {
-				stream_id,
-				packet_type: PacketType::decode(packet, ty)?,
-			}))
+			match PacketType::decode(packet, ty) {
+				Ok(packet_type) => Ok(Self::Packet(Packet {
+					stream_id,
+					packet_type,
+				})),
+				// closing stream 0 would mean closing the whole connection
+				Err(_) if ty == 0x01 && stream_id != 0 => Ok(Self::InvalidConnect(stream_id)),
+				Err(err) => Err(err),
+			}
 		} else {
 			tx.lock().await;
 			let mut handle = tx.get_handle();

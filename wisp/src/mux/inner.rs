@@ -11,7 +11,7 @@ use futures::{channel::oneshot, stream::unfold, SinkExt, StreamExt};
 use rustc_hash::FxHashMap;
 
 use crate::{
-	extensions::AnyProtocolExtension,
+	extensions::{udp::UdpProtocolExtension, AnyProtocolExtension},
 	locked_sink::Waiter,
 	packet::{
 		ClosePacket, CloseReason, ConnectPacket, ContinuePacket, MaybeExtensionPacket, Packet,
@@ -30,6 +30,7 @@ pub(crate) enum WsEvent<W: TransportWrite> {
 		oneshot::Sender<Result<MuxStream<W>, WispError>>,
 	),
 	WispMessage(Packet<'static>),
+	InvalidConnect(u32),
 	EndFut(Option<CloseReason>),
 }
 
@@ -184,6 +185,7 @@ pub(crate) struct MuxInner<R: TransportRead, W: TransportWrite, M: MultiplexorAc
 	start: Option<MuxStart<R, W>>,
 	tx: LockedWebSocketWrite<W>,
 	flow_stream_types: Box<[u8]>,
+	udp: bool,
 
 	mux: M,
 
@@ -211,6 +213,9 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor<W>> MuxInner<R, W,
 	) -> MuxInnerResult<R, W, M> {
 		let (actor_tx, actor_rx) = flume::unbounded();
 
+		let udp = extensions
+			.iter()
+			.any(|x| x.get_id() == UdpProtocolExtension::ID);
 		let flow_extensions = extensions
 			.iter()
 			.flat_map(|x| x.get_congestion_stream_types())
@@ -229,6 +234,7 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor<W>> MuxInner<R, W,
 				}),
 				tx,
 				flow_stream_types: flow_extensions,
+				udp,
 
 				mux,
 
@@ -283,6 +289,9 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor<W>> MuxInner<R, W,
 							.await?
 						{
 							MaybeExtensionPacket::Packet(x) => Ok(Some(WsEvent::WispMessage(x))),
+							MaybeExtensionPacket::InvalidConnect(id) => {
+								Ok(Some(WsEvent::InvalidConnect(id)))
+							}
 							MaybeExtensionPacket::ExtensionHandled => Ok(None),
 						}
 					} else {
@@ -323,32 +332,20 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor<W>> MuxInner<R, W,
 				WsEvent::Close(id, close, channel) => {
 					if let Some(stream) = self.streams.remove(&id) {
 						Self::close_stream(stream, close);
-						let pkt = Packet {
-							stream_id: id,
-							packet_type: PacketType::Close(close),
-						}
-						.encode();
-
-						self.tx.lock().await;
-						let ret = self.tx.get().send(pkt).await;
-						self.tx.unlock();
-
-						let _ = channel.send(ret);
+						let _ = channel.send(self.send_close(id, close.reason).await);
 					} else {
 						let _ = channel.send(Err(WispError::InvalidStreamId(id)));
 					}
 				}
 				WsEvent::EndFut(x) => {
 					if let Some(reason) = x {
-						self.tx.lock().await;
-						let _ = self
-							.tx
-							.get()
-							.send(Packet::new_close(0, reason).encode())
-							.await;
-						self.tx.unlock();
+						let _ = self.send_close(0, reason).await;
 					}
 					break;
+				}
+				WsEvent::InvalidConnect(id) => {
+					self.send_close(id, CloseReason::ServerStreamInvalidInfo)
+						.await?;
 				}
 				WsEvent::WispMessage(packet) => {
 					let should_break = self.handle_packet(packet).await?;
@@ -360,6 +357,17 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor<W>> MuxInner<R, W,
 		}
 
 		Ok(())
+	}
+
+	async fn send_close(&mut self, id: u32, reason: CloseReason) -> Result<(), WispError> {
+		self.tx.lock().await;
+		let ret = self
+			.tx
+			.get()
+			.send(Packet::new_close(id, reason).encode())
+			.await;
+		self.tx.unlock();
+		ret
 	}
 
 	fn create_stream(&mut self, ty: StreamType) -> Result<(MuxStream<W>, u32), WispError> {
@@ -411,6 +419,15 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor<W>> MuxInner<R, W,
 	async fn handle_packet(&mut self, packet: Packet<'static>) -> Result<bool, WispError> {
 		use PacketType as P;
 		match packet.packet_type {
+			// reserved for the handshake
+			P::Connect(_) if packet.stream_id == 0 => Err(WispError::InvalidStreamId(0)),
+
+			P::Connect(connect) if connect.stream_type == StreamType::Udp && !self.udp => {
+				self.send_close(packet.stream_id, CloseReason::ServerStreamInvalidInfo)
+					.await?;
+				Ok(false)
+			}
+
 			P::Connect(connect) => {
 				let stream = self.add_stream(packet.stream_id, connect.stream_type);
 				self.mux.handle_connect_packet(stream, connect)?;
@@ -427,22 +444,8 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor<W>> MuxInner<R, W,
 				{
 					let id = packet.stream_id;
 					if let Some(stream) = self.streams.remove(&id) {
-						let close = ClosePacket { reason };
-						Self::close_stream(stream, close);
-						self.tx.lock().await;
-						let ret = self
-							.tx
-							.get()
-							.send(
-								Packet {
-									stream_id: id,
-									packet_type: PacketType::Close(close),
-								}
-								.encode(),
-							)
-							.await;
-						self.tx.unlock();
-						ret?;
+						Self::close_stream(stream, ClosePacket { reason });
+						self.send_close(id, reason).await?;
 					}
 					return Ok(false);
 				}

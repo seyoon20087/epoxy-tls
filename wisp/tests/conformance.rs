@@ -10,7 +10,9 @@ use std::{
 use bytes::Bytes;
 use futures::{channel::mpsc, AsyncWriteExt, Sink, SinkExt, StreamExt};
 use wisp_mux::{
+	extensions::udp::UdpProtocolExtensionBuilder,
 	packet::StreamType, stream::MuxStream, ws::TransportWrite, ClientMux, ServerMux, WispError,
+	WispV2Handshake,
 };
 
 type ToMux = mpsc::UnboundedSender<Result<Bytes, WispError>>;
@@ -20,6 +22,7 @@ const CONNECT: u8 = 1;
 const DATA: u8 = 2;
 const CONTINUE: u8 = 3;
 const CLOSE: u8 = 4;
+const INFO: u8 = 5;
 
 const TCP_HOST: &[u8] = b"\x01\x50\x00a.b";
 
@@ -235,4 +238,53 @@ async fn overrunning_the_window_closes_the_stream() {
 	}
 	assert_eq!(drain(&mut from_mux).await, [&[CLOSE, 1, 0, 0, 0, 0x49][..]]);
 	assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn bad_connect_only_closes_its_own_stream() {
+	let (to_mux, rx, tx, mut from_mux) = pipe();
+	let (_mux, mut stream) = v1_server(&to_mux, rx, tx, 4).await;
+	drain(&mut from_mux).await;
+
+	for body in [&b"\x01\x50\x00\xff\xfe"[..], b"\x01", b""] {
+		send(&to_mux, CONNECT, 2, body);
+		assert_eq!(drain(&mut from_mux).await, [&[CLOSE, 2, 0, 0, 0, 0x41][..]]);
+	}
+	send(&to_mux, DATA, 1, b"x");
+	assert_eq!(stream.next().await.unwrap().unwrap()[..], *b"x");
+}
+
+#[tokio::test]
+async fn connect_on_stream_zero_ends_the_connection() {
+	for body in [TCP_HOST, b"\x01"] {
+		let (to_mux, rx, tx, mut from_mux) = pipe();
+		let (_mux, mut stream) = v1_server(&to_mux, rx, tx, 4).await;
+		send(&to_mux, CONNECT, 0, body);
+		assert!(stream.next().await.is_none());
+		// some v1 clients can't handle a CLOSE on stream 0
+		assert!(!drain(&mut from_mux).await.iter().any(|x| x[0] == CLOSE));
+	}
+}
+
+#[tokio::test]
+async fn udp_needs_the_extension() {
+	// the client's INFO: with and without the UDP extension
+	for (info, allowed) in [(&b"\x02\x00\x01\0\0\0\0"[..], true), (b"\x02\x00", false)] {
+		let (to_mux, rx, tx, mut from_mux) = pipe();
+		send(&to_mux, INFO, 0, info);
+		let handshake = WispV2Handshake::new(vec![UdpProtocolExtensionBuilder.into()]);
+		let (mux, fut) = ServerMux::new(rx, tx, 4, Some(handshake))
+			.await
+			.unwrap()
+			.with_no_required_extensions();
+		tokio::spawn(fut);
+		drain(&mut from_mux).await;
+
+		send(&to_mux, CONNECT, 1, b"\x02\x50\x00a.b");
+		if allowed {
+			assert_eq!(mux.wait_for_stream().await.unwrap().0.stream_type, StreamType::Udp);
+		} else {
+			assert_eq!(drain(&mut from_mux).await, [&[CLOSE, 1, 0, 0, 0, 0x41][..]]);
+		}
+	}
 }
