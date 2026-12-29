@@ -334,6 +334,16 @@ async fn client_handshake_rejections() {
 		assert!(!drain(&mut from_mux).await.iter().any(|x| x[0] == CLOSE));
 	}
 
+	// the client answers with the newest version both support
+	for (server, client) in [([2, 0], [2, 0]), ([2, 1], [2, 1]), ([2, 9], [2, 1])] {
+		let (to_mux, rx, tx, mut from_mux) = pipe();
+		send(&to_mux, INFO, 0, &server);
+		send(&to_mux, CONTINUE, 0, &4u32.to_le_bytes());
+		let res = ClientMux::new(rx, tx, Some(WispV2Handshake::new(Vec::new()))).await;
+		assert!(res.is_ok());
+		assert_eq!(drain(&mut from_mux).await[0][5..7], client);
+	}
+
 	// we reject the server
 	let (to_mux, rx, tx, mut from_mux) = pipe();
 	send(&to_mux, INFO, 0, b"\x03\x00");

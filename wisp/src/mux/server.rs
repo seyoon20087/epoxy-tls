@@ -10,7 +10,7 @@ use crate::{
 	packet::{ConnectPacket, MaybeInfoPacket, Packet, StreamType},
 	stream::MuxStream,
 	ws::{TransportRead, TransportReadExt, TransportWrite},
-	Role, WispError,
+	Role, WispError, WISP_VERSION,
 };
 
 use super::{
@@ -116,7 +116,7 @@ impl<W: TransportWrite> MultiplexorImpl<W> for ServerImpl<W> {
 			closure,
 		}) = v2
 		{
-			send_info_packet(tx, &mut builders, Role::Server).await?;
+			send_info_packet(tx, &mut builders, Role::Server, WISP_VERSION).await?;
 
 			(closure)(&mut builders).await?;
 

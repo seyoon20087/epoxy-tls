@@ -18,7 +18,7 @@ pub use mux::*;
 use locked_sink::LockedWebSocketWrite;
 pub use locked_sink::{LockedSinkGuard, LockedWebSocketWriteGuard};
 
-pub const WISP_VERSION: WispVersion = WispVersion { major: 2, minor: 0 };
+pub const WISP_VERSION: WispVersion = WispVersion { major: 2, minor: 1 };
 
 #[derive(Debug, ErrorDerive)]
 pub enum WispError {

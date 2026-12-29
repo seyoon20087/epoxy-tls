@@ -14,9 +14,9 @@ pub type ClientMux<W> = Multiplexor<ClientImpl, W>;
 
 use crate::{
 	extensions::{udp::UdpProtocolExtension, AnyProtocolExtension, AnyProtocolExtensionBuilder},
-	packet::{CloseReason, InfoPacket, Packet, PacketType},
+	packet::{CloseReason, InfoPacket, Packet, PacketType, WispVersion},
 	ws::{TransportRead, TransportWrite},
-	LockedWebSocketWrite, LockedWebSocketWriteGuard, Role, WispError, WISP_VERSION,
+	LockedWebSocketWrite, LockedWebSocketWriteGuard, Role, WispError,
 };
 
 struct WispHandshakeResult {
@@ -62,6 +62,7 @@ async fn send_info_packet<W: TransportWrite>(
 	write: &mut LockedWebSocketWrite<W>,
 	builders: &mut [AnyProtocolExtensionBuilder],
 	role: Role,
+	version: WispVersion,
 ) -> Result<(), WispError> {
 	let extensions = builders
 		.iter_mut()
@@ -69,7 +70,7 @@ async fn send_info_packet<W: TransportWrite>(
 		.collect::<Result<Vec<_>, _>>()?;
 
 	let packet = InfoPacket {
-		version: WISP_VERSION,
+		version,
 		extensions,
 	}
 	.encode();

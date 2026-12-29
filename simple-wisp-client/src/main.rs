@@ -70,6 +70,9 @@ struct Cli {
 	/// Enable certauth
 	#[arg(long)]
 	certauth: Option<PathBuf>,
+	/// Username to send with certauth
+	#[arg(long, default_value = "")]
+	certauth_username: String,
 	/// Enable motd parsing
 	#[arg(long)]
 	motd: bool,
@@ -78,7 +81,10 @@ struct Cli {
 	wisp_v2: bool,
 }
 
-async fn get_cert(path: PathBuf) -> Result<SigningKey, Box<dyn Error + Sync + Send>> {
+async fn get_cert(
+	path: PathBuf,
+	username: String,
+) -> Result<SigningKey, Box<dyn Error + Sync + Send>> {
 	let data = tokio::fs::read_to_string(path).await?;
 	let signer = ed25519_dalek::SigningKey::from_pkcs8_pem(&data)?;
 	let binary_key = signer.verifying_key().to_bytes();
@@ -86,7 +92,7 @@ async fn get_cert(path: PathBuf) -> Result<SigningKey, Box<dyn Error + Sync + Se
 	let mut hasher = Sha256::new();
 	hasher.update(binary_key);
 	let hash: [u8; 32] = hasher.finalize().into();
-	Ok(SigningKey::new_ed25519(Arc::new(signer), hash))
+	Ok(SigningKey::new_ed25519(username, Arc::new(signer), hash))
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -141,7 +147,7 @@ async fn create_mux(
 		extension_ids.push(PasswordProtocolExtension::ID);
 	}
 	if let Some(certauth) = &opts.certauth {
-		let key = get_cert(certauth.clone()).await?;
+		let key = get_cert(certauth.clone(), opts.certauth_username.clone()).await?;
 		let extension = CertAuthProtocolExtensionBuilder::new_client(Some(key));
 		extensions.push(AnyProtocolExtensionBuilder::new(extension));
 		extension_ids.push(CertAuthProtocolExtension::ID);

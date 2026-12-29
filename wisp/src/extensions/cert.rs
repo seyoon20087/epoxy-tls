@@ -88,6 +88,9 @@ impl VerifyKey {
 pub struct SigningKey {
 	/// Certificate type of the keypair.
 	pub cert_type: SupportedCertificateTypes,
+	/// Username to send, at most 255 bytes. `None` uses the Wisp v2.0 format, which has no
+	/// username. The client multiplexor does this by itself for v2.0 servers.
+	pub username: Option<String>,
 	/// SHA-256 hash of the public key.
 	pub hash: [u8; 32],
 	/// Signer.
@@ -95,14 +98,22 @@ pub struct SigningKey {
 }
 impl SigningKey {
 	/// Create a new ED25519 signing key.
-	pub fn new_ed25519(signer: Arc<dyn Signer<Signature> + Sync + Send>, hash: [u8; 32]) -> Self {
+	pub fn new_ed25519(
+		username: String,
+		signer: Arc<dyn Signer<Signature> + Sync + Send>,
+		hash: [u8; 32],
+	) -> Self {
 		Self {
 			cert_type: SupportedCertificateTypes::Ed25519,
+			username: Some(username),
 			hash,
 			signer,
 		}
 	}
 }
+
+/// Length of the client's message in Wisp v2.0: certificate type, public key hash, signature.
+const V2_0_CLIENT_LEN: usize = 1 + 32 + Signature::BYTE_SIZE;
 
 /// Certificate authentication protocol extension.
 #[derive(Debug, Clone)]
@@ -118,6 +129,8 @@ pub enum CertAuthProtocolExtension {
 	},
 	/// Client variant of certificate authentication protocol extension.
 	Client {
+		/// Username, or `None` for the Wisp v2.0 format.
+		username: Option<String>,
 		/// Chosen certificate type.
 		cert_type: SupportedCertificateTypes,
 		/// SHA-256 hash of public key.
@@ -156,11 +169,16 @@ impl ProtocolExtension for CertAuthProtocolExtension {
 				out.freeze()
 			}
 			Self::Client {
+				username,
 				cert_type,
 				hash,
 				signature,
 			} => {
-				let mut out = BytesMut::with_capacity(1 + signature.len());
+				let mut out = BytesMut::new();
+				if let Some(username) = username {
+					out.put_u8(username.len().try_into().unwrap());
+					out.extend_from_slice(username.as_bytes());
+				}
 				out.put_u8(cert_type.bits());
 				out.extend_from_slice(hash);
 				out.extend_from_slice(signature);
@@ -240,6 +258,17 @@ impl CertAuthProtocolExtensionBuilder {
 		}
 	}
 
+	/// Use the Wisp v2.0 format, if this is a client variant.
+	pub(crate) fn remove_username(&mut self) {
+		if let Self::ClientBeforeChallenge { signer } | Self::ClientAfterChallenge { signer, .. } =
+			self
+		{
+			if let Some(signer) = signer {
+				signer.username = None;
+			}
+		}
+	}
+
 	/// Set the credentials sent to the server, if this is a client variant.
 	pub fn set_signing_key(&mut self, key: SigningKey) {
 		match self {
@@ -271,6 +300,18 @@ impl ProtocolExtensionBuilder for CertAuthProtocolExtensionBuilder {
 				..
 			} => {
 				// validate and parse response
+				// Wisp v2.0 has no username, and is always shorter than v2.1
+				if bytes.len() != V2_0_CLIENT_LEN {
+					if bytes.remaining() < 1 {
+						return Err(WispError::PacketTooSmall);
+					}
+					let username_len = usize::from(bytes.get_u8());
+					if bytes.remaining() < username_len {
+						return Err(WispError::PacketTooSmall);
+					}
+					// only has to be valid: the key identifies the client
+					std::str::from_utf8(&bytes.split_to(username_len))?;
+				}
 				if bytes.remaining() < 1 + 32 {
 					return Err(WispError::PacketTooSmall);
 				}
@@ -354,6 +395,10 @@ impl ProtocolExtensionBuilder for CertAuthProtocolExtensionBuilder {
 				if !cert_types.iter().any(|x| x == signer.cert_type) {
 					return Err(WispError::CertAuthExtensionCertTypeInvalid);
 				}
+				if let Some(username) = &signer.username {
+					// has to fit its length field
+					u8::try_from(username.len())?;
+				}
 
 				let signature: Bytes = signer
 					.signer
@@ -363,6 +408,7 @@ impl ProtocolExtensionBuilder for CertAuthProtocolExtensionBuilder {
 					.into();
 
 				Ok(CertAuthProtocolExtension::Client {
+					username: signer.username.clone(),
 					cert_type: signer.cert_type,
 					hash: signer.hash,
 					signature: signature.clone(),
@@ -399,5 +445,75 @@ mod tests {
 				.build_from_bytes(Bytes::from(vec![1u8; len]), Role::Client);
 			assert!(matches!(res, Err(WispError::PacketTooSmall)), "len {len}");
 		}
+	}
+
+	/// "Signs" by repeating the first byte of the message.
+	struct TestKey;
+	impl Signer<Signature> for TestKey {
+		fn try_sign(&self, msg: &[u8]) -> Result<Signature, ed25519::Error> {
+			Ok(Signature::from_bytes(&[msg[0] & 0x0f; 64]))
+		}
+	}
+	impl Verifier<Signature> for TestKey {
+		fn verify(&self, msg: &[u8], sig: &Signature) -> Result<(), ed25519::Error> {
+			(*sig == self.try_sign(msg)?)
+				.then_some(())
+				.ok_or_else(ed25519::Error::new)
+		}
+	}
+
+	#[test]
+	fn both_versions_authenticate() {
+		for (username, v2_0) in [("", false), ("user", false), ("user", true)] {
+			let mut server = CertAuthProtocolExtensionBuilder::new_server(
+				vec![VerifyKey::new_ed25519(Arc::new(TestKey), [7; 32])],
+				true,
+			);
+			let mut client = CertAuthProtocolExtensionBuilder::new_client(Some(
+				SigningKey::new_ed25519(username.to_string(), Arc::new(TestKey), [7; 32]),
+			));
+			let challenge = server.build_to_extension(Role::Server).unwrap().encode();
+			client.build_from_bytes(challenge, Role::Client).unwrap();
+			if v2_0 {
+				client.remove_username();
+			}
+			let msg = client.build_to_extension(Role::Client).unwrap().encode();
+
+			let mut start = vec![1];
+			start.extend([7; 32]);
+			if !v2_0 {
+				start.splice(0..0, username.bytes());
+				start.insert(0, username.len().try_into().unwrap());
+			}
+			assert!(msg.starts_with(&start));
+			assert_eq!(msg.len(), start.len() + 64);
+
+			for (offset, change) in [(1, 0xf0), (65, 1)] {
+				// the signature, then the key hash
+				let mut bad = msg.to_vec();
+				let i = bad.len() - offset;
+				bad[i] ^= change;
+				assert!(matches!(
+					server.build_from_bytes(bad.into(), Role::Server),
+					Err(WispError::CertAuthExtensionSigInvalid)
+				));
+			}
+			for len in 0..msg.len() {
+				assert!(server
+					.build_from_bytes(msg.slice(..len), Role::Server)
+					.is_err());
+			}
+			assert!(server.build_from_bytes(msg, Role::Server).is_ok());
+		}
+	}
+
+	#[test]
+	fn long_username_is_an_error_not_a_panic() {
+		let key = SigningKey::new_ed25519("a".repeat(256), Arc::new(TestKey), [7; 32]);
+		let mut client = CertAuthProtocolExtensionBuilder::new_client(Some(key));
+		client
+			.build_from_bytes(Bytes::from_static(&[1, 1, 5]), Role::Client)
+			.unwrap();
+		assert!(client.build_to_extension(Role::Client).is_err());
 	}
 }

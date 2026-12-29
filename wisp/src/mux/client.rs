@@ -3,10 +3,10 @@ use futures::channel::oneshot;
 use crate::{
 	extensions::udp::UdpProtocolExtension,
 	mux::send_info_packet,
-	packet::{ConnectPacket, ContinuePacket, MaybeInfoPacket, Packet, StreamType},
+	packet::{ConnectPacket, ContinuePacket, MaybeInfoPacket, Packet, StreamType, WispVersion},
 	stream::MuxStream,
 	ws::{TransportRead, TransportReadExt, TransportWrite},
-	LockedWebSocketWrite, Role, WispError,
+	LockedWebSocketWrite, Role, WispError, WISP_VERSION,
 };
 
 use super::{
@@ -76,7 +76,25 @@ impl<W: TransportWrite> MultiplexorImpl<W> for ClientImpl {
 				MaybeInfoPacket::Info(info) => {
 					// v2 server
 					(closure)(&mut builders).await?;
-					send_info_packet(tx, &mut builders, Role::Client).await?;
+
+					// the newest version both sides support
+					let version = WispVersion {
+						major: WISP_VERSION.major,
+						minor: WISP_VERSION.minor.min(info.version.minor),
+					};
+					// after the closure, which may have set the key
+					#[cfg(feature = "certificate")]
+					if version.minor == 0 {
+						use crate::extensions::{
+							cert::CertAuthProtocolExtensionBuilder, ProtocolExtensionBuilderListExt,
+						};
+						if let Some(cert) =
+							builders.find_extension_mut::<CertAuthProtocolExtensionBuilder>()
+						{
+							cert.remove_username();
+						}
+					}
+					send_info_packet(tx, &mut builders, Role::Client, version).await?;
 
 					let mut supported_extensions =
 						get_supported_extensions(info.extensions, &mut builders);
