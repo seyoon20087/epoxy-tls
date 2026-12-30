@@ -1,1 +1,19 @@
-{ "image": "mcr.microsoft.com/devcontainers/rust:latest" }
+{
+  "image": "mcr.microsoft.com/devcontainers/rust:latest",
+  "containerEnv": {
+	// the following line is for the client; gcc does not target wasm32
+    "CC_wasm32_unknown_unknown": "clang-23"
+
+	// if you want to use LLVM for server compilation too
+	// either run these commands (before running `cargo b -r -p epoxy-server`)...
+    // export CC=clang-23 CXX=clang++-23 AR=llvm-ar-23
+    // export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang-23
+    // export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
+    //
+	// OR uncomment the following and rebuild the container...
+    // "CC": "clang-23", "CXX": "clang++-23", "AR": "llvm-ar-23",
+    // "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": "clang-23"
+    // "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C link-arg=-fuse-ld=lld"
+  },
+  "postCreateCommand": "curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh && sudo bash /tmp/llvm.sh 23 && sudo apt-get install -y binaryen && cargo install --locked wasm-bindgen-cli --version 0.2.100"
+}
