@@ -8,6 +8,8 @@ You can view a recent flamegraph of the server under load [here](flamegraph.svg?
 ```bash
 cargo b -r
 ```
+Building needs a C compiler; some targets may also need CMake.
+
 The executable will be placed at `target/release/epoxy-server`.
 You can optionally add the environment variable `RUSTFLAGS="-C target-cpu=native"` to optimize for the current CPU.
 
