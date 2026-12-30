@@ -392,16 +392,20 @@ impl ServerListener {
 			.context("failed to parse private key")?
 			.context("no private key found")?;
 
+		// explicit: the client crate enables `ring`, and rustls panics if it has to pick between two
+		let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+		// implemented by rustls but not in its default groups
+		provider
+			.kx_groups
+			.push(rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768);
+
 		let cfg = Arc::new(
-			// explicit: the client crate enables `ring`, and rustls panics if it has to pick between two
-			rustls::ServerConfig::builder_with_provider(Arc::new(
-				rustls::crypto::aws_lc_rs::default_provider(),
-			))
-			.with_safe_default_protocol_versions()
-			.context("failed to set tls versions")?
-			.with_no_client_auth()
-			.with_single_cert(public, private)
-			.context("failed to create server config")?,
+			rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+				.with_safe_default_protocol_versions()
+				.context("failed to set tls versions")?
+				.with_no_client_auth()
+				.with_single_cert(public, private)
+				.context("failed to create server config")?,
 		);
 
 		Ok(TlsAcceptor::from(cfg))
