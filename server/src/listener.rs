@@ -393,10 +393,15 @@ impl ServerListener {
 			.context("no private key found")?;
 
 		let cfg = Arc::new(
-			rustls::ServerConfig::builder()
-				.with_no_client_auth()
-				.with_single_cert(public, private)
-				.context("failed to create server config")?,
+			// explicit: the client crate enables `ring`, and rustls panics if it has to pick between two
+			rustls::ServerConfig::builder_with_provider(Arc::new(
+				rustls::crypto::aws_lc_rs::default_provider(),
+			))
+			.with_safe_default_protocol_versions()
+			.context("failed to set tls versions")?
+			.with_no_client_auth()
+			.with_single_cert(public, private)
+			.context("failed to create server config")?,
 		);
 
 		Ok(TlsAcceptor::from(cfg))
